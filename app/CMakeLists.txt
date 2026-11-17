@@ -29,6 +29,10 @@ if(NOT EXISTS "${NBCORE_LIB}")
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Quick QuickControls2 QuickWidgets)
+# Linux KDE 适配:GlobalShortcuts portal 热键腿(DBus;Windows 不链接)。
+if(UNIX AND NOT APPLE)
+    find_package(Qt6 REQUIRED COMPONENTS DBus)
+endif()
 
 # REQUIRES 6.5(QML 侧已做跨版本兼容,见 TranslateView.qml 2026-11-07 的
 # ContextMenu.menu → TapHandler 改写 —— 该附加属性是 Qt 6.9-only,曾致 6.8 下
@@ -61,6 +65,8 @@ add_executable(nextboard WIN32
     src/host/text_edit_flow.cpp
     src/host/core_bridge.cpp
     src/host/memory_probe.cpp
+    src/host/session_caps.cpp
+    src/host/hotkey_portal.cpp
     src/panel/panel_window.cpp
     src/panel/qml_bootstrap.cpp
     src/panel/core_facade.cpp
@@ -157,6 +163,9 @@ target_link_libraries(nextboard PRIVATE
     Qt6::QuickControls2
     Qt6::QuickWidgets
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(nextboard PRIVATE Qt6::DBus)
+endif()
 # Windows 系统库(Linux 无对应物,各能力在源码层按平台拆分,docs/29 §5):
 #   dwmapi               → 窗口圆角(window_effects)
 #   ole32/oleaut32/uiautomationcore → 智能框选元素级探测(UIA;窗口级 S1 不依赖,

@@ -97,6 +97,11 @@ void wheelAt(QWidget* w, const QPoint& pos, bool up) {
 ///
 /// ⚠️ 不能写 `(a - b).manhattanLength()`:QRect 的 operator- 是**区域差集**,
 ///    不是坐标差;QSize 也没有 manhattanLength。逐边比较才是本意。
+/// 失败文案用的矩形格式(:x,:y :w x :h),把原点也带出来。
+QString rectToString(const QRect& r) {
+    return QStringLiteral("%1,%2 %3x%4").arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());
+}
+
 bool nearRect(const QRect& a, const QRect& b, int tol = 2) {
     return qAbs(a.x() - b.x()) <= tol && qAbs(a.y() - b.y()) <= tol &&
            qAbs(a.width() - b.width()) <= tol && qAbs(a.height() - b.height()) <= tol;
@@ -459,14 +464,24 @@ void runSmartCaptureFlow() {
             QApplication::processEvents();
         }
         check(confirmed, QStringLiteral("按 Enter 后 regionConfirmed 发出"));
+        // ⚠️ `expected` 已经是**本屏相对的逻辑矩形**(上面构造时减过 screenGeo 原点),
+        //    这里只做 逻辑→物理 的缩放,**不能再减一次屏原点**。曾经的写法多减了
+        //    一次:主屏原点 (0,0) 时恒等无害,一旦遮罩建在原点非 0 的屏上
+        //    (本机 eDP-1 在 (0,1620))期望值就变成 y=-1440 —— 尺寸完全一致、
+        //    只有原点偏,日志只打宽高时看起来"930x630 == 930x630 却是红的",
+        //    极难定位(2026-11-17 修)。产品路径一直是对的。
         const QRect expectedPhysical(
-            QPoint(qRound(expected.x() * dpr), qRound(expected.y() * dpr))
-                - screenPhysicalRef.topLeft(),
+            QPoint(qRound(expected.x() * dpr), qRound(expected.y() * dpr)),
             QSize(qRound(expected.width() * dpr), qRound(expected.height() * dpr)));
+        // ⚠️ 失败文案必须带**原点**:只打宽高时,"930x630 vs 930x630" 看起来
+        //    完全一样却是红的 —— 差异其实在 x/y(多屏下屏原点非 0 时最容易),
+        //    而旧文案会把排查引向"尺寸算错了"这个错误方向。
+        qInfo() << "SMART  confirmedRect =" << confirmedRect << " expectedPhysical ="
+                << expectedPhysical << " dpr =" << dpr
+                << " screenGeo =" << screenGeo << " frozen =" << frozen.size();
         check(confirmed && nearRect(confirmedRect, expectedPhysical, 3),
-              QStringLiteral("确认矩形 == 目标窗口的物理像素(得 %1x%2,期望 %3x%4)")
-                  .arg(confirmedRect.width()).arg(confirmedRect.height())
-                  .arg(expectedPhysical.width()).arg(expectedPhysical.height()));
+              QStringLiteral("确认矩形 == 目标窗口的物理像素(得 %1,期望 %2)")
+                  .arg(rectToString(confirmedRect), rectToString(expectedPhysical)));
 
         // ---- C. 手框不被破坏(浮条模式)----
         overlay->close();
@@ -555,8 +570,13 @@ void runSmartCaptureFlow() {
             ovW->show();
             QApplication::processEvents();
 
-            const QPoint inShared(qRound(shared.center().x() / dpr) - screenGeo.x(),
-                                  qRound(shared.center().y() / dpr) - screenGeo.y());
+            // ⚠️ shared 的**原点是 screenPhysD**(= screenGeo.topLeft()),意即它
+            //    已经是"本屏相对物理"。转 widget 局部逻辑坐标只需除以 dpr,
+            //    **不能再减一次 screenGeo 原点** —— 多减的写法在主屏(y=0)恒等
+            //    无害,但在原点非 0 的屏上会算到窗口外(本机 y 变成 -190),
+            //    于是悬停永远不命中,整段 D 全红。与 B 段 expectedPhysical 同源缺陷。
+            const QPoint inShared(qRound((shared.center().x() - screenPhysD.x()) / dpr),
+                                  qRound((shared.center().y() - screenPhysD.y()) / dpr));
             moveMouse(ovW, inShared);
             QApplication::processEvents();
             const QRect beforeWheel = ovW->smartCandidate();
@@ -631,9 +651,14 @@ void runSmartCaptureFlow() {
             QApplication::processEvents();
 
             // 光标落在元素内部 → 应命中元素(更细),而不是窗口
+            // ⚠️ 换算次序:先减屏原点(物理域),再除以 dpr。反过来的写法
+            //    `round(px/dpr) - origin` 以**逻辑像素**为单位减了一个**物理**
+            //    原点 —— 主屏(0,0)恒等无害,原点非 0 的屏上必然算飞
+            //    (本机 y:正确 193,错误 -347)。elem.physical 继承自
+            //    targetCand.physical = 绝对物理,故这里要减。
             const QPoint inElemLocal =
-                QPoint(qRound(elem.physical.center().x() / dpr) - screenGeo.x(),
-                       qRound(elem.physical.center().y() / dpr) - screenGeo.y());
+                QPoint(qRound((elem.physical.center().x() - screenGeo.x()) / dpr),
+                       qRound((elem.physical.center().y() - screenGeo.y()) / dpr));
             moveMouse(overlay4, inElemLocal);
             QApplication::processEvents();
 
@@ -927,11 +952,19 @@ void runSmartCaptureFlow() {
                 QApplication::processEvents();
                 const QImage hoverGrab = ovLight->grab().toImage().convertToFormat(
                     QImage::Format_RGB32);
-                // 采样坐标 = 窗口局部坐标。ovLight 的 setGeometry(otherGeo) 让窗口
-                // 局部原点 == 屏内 (0,0),故 otherOrigin 可直接用。
-                const QRect plateZone(otherOrigin.x() - 4,
-                                      qMax(0, otherOrigin.y() - 40),
-                                      140, 38);
+                // 采样坐标必须用**抓图的像素域**:QWidget::grab() 返回的是设备
+                // 像素(本机 2880x1620 = 逻辑 1920x1080 × dpr1.5),而
+                // otherOrigin 是逻辑坐标。以前直接拿逻辑矩形去采样物理图,
+                // 采样窗实际落在提示底板的左上方另一块区域 —— 于是"采纳前/后
+                // 亮度都是 157",断言恒红(产品其实正确,2026-11-17 修)。
+                const QRect plateZoneLogical(otherOrigin.x() - 4,
+                                             qMax(0, otherOrigin.y() - 40),
+                                             140, 38);
+                const QRect plateZone(
+                    QPoint(qRound(plateZoneLogical.x() * otherDpr),
+                           qRound(plateZoneLogical.y() * otherDpr)),
+                    QSize(qRound(plateZoneLogical.width() * otherDpr),
+                          qRound(plateZoneLogical.height() * otherDpr)));
                 auto zoneLuma = [](const QImage& img, const QRect& z) {
                     int sum = 0;
                     int n = 0;

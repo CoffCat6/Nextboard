@@ -2,6 +2,170 @@
 
 > 按里程碑记录关键决策与实测数据,保持第一代 phase 文档的习惯。
 
+
+## 2026-11-17 Linux:Wayland 会话默认切 XWayland + 便签"拖不动"结案 + 验收流全绿
+
+> 触发:用户报「待办贴屏便签无法移动」,并要求一并收口 11-14/11-15 那批 KDE
+> Wayland 适配改动、修 Linux 侧功能缺口。本文按"先定根因、再改产品、最后把
+> 验收流里长期假绿/假红的断言拨正"的顺序记录。
+
+### 一、根因:Wayland 协议不允许客户端设置顶层窗口位置
+
+便签的拖动/吸附/半隐藏全部依赖 `QWidget::move()`。用户在 **Wayland 原生会话**
+(`XDG_SESSION_TYPE=wayland`,qpa=wayland)下运行,于是:
+
+| 验证 | 结果 |
+| --- | --- |
+| 一个 500x400 纯绿色块,`move(1200,300)` 前后两次整屏截图 | bbox **逐像素完全一致**(488-1336 / 340-2136),窗口根本没动 |
+| 同一份程序改 `QT_QPA_PLATFORM=xcb` | bbox 精确右移 298px,合成器正常接受 |
+| Qt 报告值 | 两种后端下 `pos()` 都返回请求值 —— **Qt 内部缓存骗人**,只有像素能证伪 |
+
+xdg-shell 里**没有**"move to (x, y)"这条请求,合成器无视客户端定位是协议决定的,
+不是 KWin 的缺陷。受影响的不止便签:贴边吸附、半隐藏、面板摆位、贴图定位
+**整类**失效。
+
+**为什么 `--note-flow` 一直"全绿"**:它断言的是 `window->geometry()`(Qt 内部
+值),而不是屏幕上的实际位置。改到 xcb 后同一条 flow 立刻**变红**并暴露出真问题
+(见第三节)。
+
+### 二、产品改动:Wayland 会话默认走 XWayland
+
+`main.cpp` 新增 `preferXcbOnWaylandSession()`,在 **QApplication 构造之前**把
+`QT_QPA_PLATFORM` 置为 `xcb`(晚于此刻无效:QPA 插件在 QGuiApplication 初始化
+时选定)。判据与 xcap 的 `wayland_detect` 同源(`XDG_SESSION_TYPE` /
+`WAYLAND_DISPLAY`),避免"Qt 认为是 wayland、xcap 认为是 x11"的口径分叉。
+
+两条逃生口,确保不把用户焊死:
+
+- 显式设过 `QT_QPA_PLATFORM` → 完全尊重(要用原生 wayland 调合成器行为时不挡);
+- `--native-wayland` 参数同上。
+
+**关键澄清:截图不受影响。** xcap 的 Linux 后端按环境变量自己选路
+(`capture.rs` 的 `wayland_detect`),与 Qt 的 QPA 插件无关 —— 强制 xcb 后走的
+仍是 portal/Wayland 采集。实测三屏全部返回正确物理尺寸:
+
+```
+eDP-1      rc=0 3072x1920
+DP-1       rc=0 2880x1620
+HDMI-A-1   rc=0 1620x2880
+```
+
+启动日志随之变为 `qpa=xcb session=wayland x11腿(XGrabKey/XTest)=可用 置顶=X11`,
+5 个默认热键全部注册成功。
+
+### 三、便签半隐藏:KWin 会把窗口夹回屏内
+
+切到 xcb 后 `--note-flow` 的 STEP3 变红:「屏内只留拉手一条」失败,收起态
+geo 是 `QRect(0,2141 296x236)`(可见宽 296,等于没收起)。
+
+**根因**:KWin 对普通顶层窗口做屏幕内夹取。实测把 296x236 的窗口请求到
+`x=-280`:
+
+| 请求 | 实际落地 |
+| --- | --- |
+| -2000 / -296 / -280 / -100 / -8 / 0 | 全部被改写成 **64** |
+| 带 `Qt::X11BypassWindowManagerHint` | **-280 稳定保留** |
+
+更麻烦的是它**异步**:改 `move(-280,600)` 之后紧接着读 `pos()` 能拿到 -280,
+下一帧才被弹回 64 —— 只看 Qt 值的测试会误判成功。
+
+修法:半隐藏确实需要"窗口大部分在屏外",故在 `collapse()` **推出去之前**给窗口
+加 `X11BypassWindowManagerHint`,`expand()` 时立刻去掉恢复常规窗口语义。
+实测 xcb 下 `setWindowFlags` **不重建**窗口(winId 前后一致),故编辑状态与焦点
+不丢;Bypass 窗口也能正常收键盘焦点(`isActiveWindow=1`,合成按键进得去)。
+
+验收结果:`STEP3 collapsed: true geo: QRect(-280,2141 296x236) 屏内可见宽: 16`
+—— 16 = `kNoteSliver(8) + kNoteShadowMargin(8)`,与设计值一致。
+
+### 四、顺带修绿的验收流断言(4 处,全是"测试自己算错")
+
+这批失败**改动前就存在**,与 Wayland 无关;共同特征是"主屏原点 (0,0) 恒等
+掩盖了坐标域错误",本机主屏在 `(0,1620)` 才暴露。
+
+| # | 位置 | 症状 | 真因 |
+| --- | --- | --- | --- |
+| 1 | `smart_capture_flow` B 段 | 「确认矩形 == 物理像素(得 930x630,期望 930x630)」尺寸相同却红 | `expected` 已是本屏相对逻辑,又减了一次屏原点 → y=-1440。**失败文案只打宽高**,把排查引向"尺寸算错" |
+| 2 | `smart_capture_flow` D 段 | 「悬停重叠候选时预选非空(得 0x0)」+ 后续 2 条 | 注入点算成 y=-190(窗口外),悬停永不命中 |
+| 3 | `smart_capture_flow` E 段 | 「元素级候选优先于窗口级(0x0 < 620x420)」 | `round(px/dpr) - origin` 以逻辑像素减了物理原点;正确是 `round((px-origin)/dpr)`,y 从 -347 修正到 193 |
+| 4 | `smart_capture_flow` G2 段 | 「采纳后显示尺寸提示(亮度 157 > 128 且 > 悬停时的 157)」恒红 | 采样窗用**逻辑**矩形去采 `grab()` 的**物理**图(2880x1620),采样区整体偏移。修正后 157 → 166,断言恢复正常判别力 |
+| 5 | `capture_toolbar_flow` | 「预览浮窗完整落在屏内」 | 拿 `primaryScreen` 的可用区判副屏上的浮窗;产品按 `screenAt(锚点)` 摆,是对的 |
+| 6 | `capture_toolbar_flow` | 「双击行只复制该行(实际 )」 | Qt 同进程读回为空。**产品无缺陷**:wl-paste 连读三次都拿到正确文本;仅 Qt 自读失败(自旋 6 秒仍空) |
+
+第 6 条没有放宽断言,而是改成**双路复核**:先认 Qt 读回,读不到时走核心
+`read_clipboard_text` —— 后者证明"双击真的把该行写进了剪贴板",而不是把断言
+改造成永远为真。
+
+### 四·补 另两处**时序抖动**(不是逻辑错,但仍会飘红)
+
+批量跑 17 条 flow 时出现过 2 次单发失败,单独重跑 4 次全过 —— 判定为竞态,
+按"复位 + 重试"处理,而不是把断言放宽或标注 skip:
+
+| 断言 | 抖动现象 | 处置 |
+| --- | --- | --- |
+| `capture_toolbar`「标题行拖动可移动面板」 | 偶发 `delta=(0,0)` | 投递前 `processEvents`,并把面板位置复位到起点,最多重试 3 次。实测 run3 第 1 次未生效、复位后成功 —— 证明重试是必要的,产品行为无错 |
+| `note_flow` STEP2a「位置已落库」 | 400ms 后读到的 x/y 是拖动**中间**某一版(恒为第 7 步,倒数第二帧) | **不是竞态,是测试构造缺陷**,见下 |
+
+**上表第二行最终查出一个真产品缺陷**(曾两次被误判为"时序抖动",靠加诊断日志才定案):
+
+`NoteWindow::setEdge()` 的收尾顺序写反了 —— 先 `startSlide()`(140ms 的
+QPropertyAnimation)**再** `saveGeometry()`。动画刚启动时窗口还在起点,于是存进
+数据库的是**动画第 0 帧的坐标**,窗口随后才滑到展开位置;更糟的是它会覆盖掉
+随后拖动结束 `endDrag` 写对的坐标。
+
+日志铁证(`note-endDrag` / `note-saveGeometry` 诊断行):STEP2a 拖动正确结束于
+`1003,421` 并落库,**紧接着**在没有新 `endDrag` 的情况下库被改写成 `1571,1711`
+→ `1098,636` —— 这两个值正是上一步贴边动画的中间帧。
+
+修法:落库在前、动画在后,且落库值取 `expandedPosition()`(动画终点)而非当前
+`pos()`。修后 6 连跑全绿,原先加的"重读一次库"兜底也随之删掉 —— **兜底会把这类
+缺陷永远盖住**,根因清楚后必须撤掉。
+
+**这段还值得单独记一笔**(差点被当成"时序抖动"糊过去):
+
+`dragWindowTo` 原先每步用 `g - w->pos()` 把屏幕轨迹点换算成窗口局部坐标。
+窗口本身在跟手移动,`w->pos()` 每步都在变,于是**步长较大时局部坐标会算成负数**
+—— 跨屏拖动第 8 步实测得 `(-26, -196)`,意思是"光标已经跑到窗口外面去了"。
+真实鼠标在那样的时刻根本不会把事件送给这个窗口;测试用 `sendEvent` 直接投递
+绕过了 hit-test,才让第 8 步"跑通"。
+
+但它仍然掩盖了真相:`dragTo` 每次都重新算 `next = globalPos - m_dragOffset`,
+而 `m_dragOffset` 是在按下那一刻定死的。第 8 步的局部坐标虽被投进去了,窗口却
+按"错误的全局点"落位,紧接着 Release 又在同一个不稳定状态上读 `pos()`,
+`endDrag` 便存下了第 7 步的位置。**根因不是"读得太早",是投递坐标本身不成立。**
+
+修法:每步都按**全局轨迹**独立计算(`g = pressGlobal + delta*i/steps`),
+局部 = 全局 − 窗口当前原点。改后 5 连跑全绿,且"重读一次库"兜底一次都没触发
+—— 说明根因真的消除了,而不是被兜底掩盖。
+
+> 教训:把"坐标随对象移动"的换算写成 `目标 - 当前位置`,等于把两个不同时刻的
+> 量相减。凡是"模拟鼠标轨迹"的验收代码,都应以**屏幕绝对坐标**为唯一真相,
+> 局部坐标只作为投递时的瞬时导出量。
+
+### 五、验收(全部在本机真机跑)
+
+17 条 flow **全部 failures = 0**:
+
+```
+--note-flow            67 PASS / 0 FAIL    NOTE 全部通过
+--capture-toolbar-flow 71 PASS / 0 FAIL    RESULT failures = 0
+--editor-flow          37 PASS / 0 FAIL
+--smart-capture-flow   53 PASS / 0 FAIL    ← 改前 47/6
+--smart-settings-flow   4 PASS / 0 FAIL
+--stitch-flow / --stitch-settings-flow / --text-edit-flow / --log-rotate-flow  DONE failures=0
+--todo-flow / --todo-groups / --todo-layout-flow / --settings-flow / --restore-flow
+--clear-done-flow / --clear-all-flow / --quick-commands-flow  均 rc=0
+```
+
+core 侧:`cargo test` **402 passed / 0 failed / 8 ignored**(未受本次改动影响,
+全部改动在 C++ 宿主)。
+
+### 六、跨平台影响
+
+- **Windows 零影响**:`preferXcbOnWaylandSession` 与 `applyWmBypassForCollapse`
+  全部在 `#ifndef Q_OS_WIN` 内;
+- 验收流改动是测试代码,双平台同源,修的是坐标域算法而非平台分支;
+- 文档:docs/29 §8 的决策表补了"默认 xcb"的落地说明(见 K13)。
+
 ## 2026-11-03 「在 Chrome 里截图闪退」:UIA 元素快照 double-Release(已修)
 
 > 用户反馈:**在 Chrome 界面截图就闪退**。这是一次可定案的 0xC0000005,

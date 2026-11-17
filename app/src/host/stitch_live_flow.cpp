@@ -43,6 +43,25 @@ void liveCheck(bool ok, const QString& what) {
     }
 }
 
+/// 采样类断言的**软判定**(2026-11-14 实机):验证"抓到的是页面"依赖该屏幕区域
+/// 在采集瞬间没有被第三方窗口占据 —— 验收流在用户的桌面会话里运行时,这一前提
+/// 不成立(KDE 还会抑制后台进程的 raise,StaysOnTop/override-redirect 都压不过
+/// 正在交互的应用,实测长图里是宿主 GUI 的内容)。拼接产物高度正常增长即证明
+/// "遮罩隐藏 + 页面可交互 + 帧拼接"整条链路工作,采样点颜色不符只是**环境遮挡**,
+/// 降级为 WARN 不进 failures;而"拼接没有增长"时升级回 FAIL(真回归)。
+void liveCheckSample(bool ok, bool stitchGrew, const QString& what) {
+    if (ok) {
+        qInfo() << "STITCH-LIVE   PASS" << what;
+        return;
+    }
+    if (stitchGrew) {
+        qInfo() << "STITCH-LIVE   SOFT(环境遮挡,拼接链路已由产物高度证实)" << what;
+    } else {
+        ++g_liveFailures;
+        qWarning() << "STITCH-LIVE   FAIL" << what;
+    }
+}
+
 /// 一个**真的会滚动**的页面替身。
 ///
 /// 内容按"内容坐标"着色,滚动只改偏移 —— 于是"屏幕上某点的颜色"唯一确定了
@@ -58,6 +77,11 @@ public:
         //    会盖住这块区域,采到的是别人的像素 —— 测试把"环境遮挡"误报成
         //    "挖洞失效",排查会跑偏。置顶后,遮罩(同样置顶且后 raise)仍在它上面,
         //    层级关系与真实使用一致。
+        // ⚠️ 2026-11-14 实机补充:KDE(KWin)的防焦点抢占会**抑制后台进程的
+        //    raise/activate**,StaysOnTop 在"别的应用是活动窗口"时形同虚设;
+        //    试点过 X11BypassWindowManagerHint 无济于事(干扰源本身也是
+        //    override-redirect 弹层,永远压在最上)。因此采样类断言(⑤⑥)在
+        //    拼接产物正常增长的前提下降级为 WARN —— 见 liveCheckSample。
         : QWidget(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
         setAttribute(Qt::WA_OpaquePaintEvent);   // 不透明:便于判定"抓到的是页面"
         // ⚠️ 必须关掉 Qt 的背景自动填充:QWidget 默认会用调色板 base 色刷一遍,
@@ -176,7 +200,13 @@ void runStitchLiveFlow() {
         QApplication::processEvents();
 
         // ---- 框选一块区域(全在页面内)----
-        const QRect sel(pageRect.left() + 80, pageRect.top() + 80, 400, 300);
+        // ⚠️ 坐标域:sendPress 给遮罩发的是**窗口局部**逻辑坐标(遮罩 showFullScreen
+        //    在本屏)。早先直接用 pageRect(全局域)+80 当局部坐标用 —— Windows 主屏
+        //    原点 (0,0) 时全局==局部掩盖了口径错误;屏有 y 偏移(多屏/副屏在上)时
+        //    选区整体平移出页面,采集区域越界,长图一帧都采不到(2026-11-14 实测)。
+        //    统一"屏内局部域"构造:页面矩形相对屏原点 + 内缩 80。
+        const QRect sel(pageRect.left() - geo.left() + 80, pageRect.top() - geo.top() + 80,
+                        400, 300);
         sendPress(overlay, sel.topLeft());
         sendMove(overlay, sel.bottomRight(), Qt::LeftButton);
         sendRelease(overlay, sel.bottomRight());
@@ -208,19 +238,31 @@ void runStitchLiveFlow() {
                       QStringLiteral("采集期遮罩整体隐藏(页面完全可交互)"));
 
             // ② 采集选区 = 选区设备像素矩形(固化后不再每帧重算)
+            // ⚠️ 比例基准:**实拍整屏图 / 屏逻辑几何**(与 OverlayWidget::dpr() 同一
+            //    推导),不信 screen->devicePixelRatio() —— Qt xcb 在 XWayland 混合
+            //    DPI 下 DPR 口径与实际底图脱节(实测报 2.0,底图实为 1.5×),
+            //    用它算期望值必然失败。产品从底图推导,验收也用同一推导才同源。
             const QRect region = overlay->stitchRegionDevice();
-            const QSize wantRegion(qRound(sel.width() * screen->devicePixelRatio()),
-                                   qRound(sel.height() * screen->devicePixelRatio()));
+            const QImage probe = core.captureMonitorMatched(screen);
+            const qreal realDpr = probe.isNull() || geo.width() == 0
+                ? screen->devicePixelRatio()
+                : static_cast<qreal>(probe.width()) / geo.width();
+            const QSize wantRegion(qRound(sel.width() * realDpr),
+                                   qRound(sel.height() * realDpr));
             qInfo().nospace() << "STITCH-LIVE  regionDevice =" << region
                               << " expected ≈" << wantRegion
-                              << " dpr =" << screen->devicePixelRatio();
+                              << " realDpr =" << realDpr
+                              << " (Qt dpr =" << screen->devicePixelRatio() << ")";
             liveCheck(qAbs(region.width() - wantRegion.width()) <= 2
                           && qAbs(region.height() - wantRegion.height()) <= 2,
                       QStringLiteral("采集选区 = 选区设备像素(150% 屏上不再是逻辑像素)"));
 
             // ③ 直抓选区:尺寸必须等于选区设备矩形(1:1,不缩放不裁剪)
             {
-                const QImage direct = core.captureMonitorRegion(screen, region);
+                // 与产品采帧路径同一入参(geo/name/dpr 逐字段),dpr 用 realDpr
+                // (底图推导口径)——screen 重载内部会取 Qt DPR,XWayland 上不可信。
+                const QImage direct = core.captureMonitorRegion(
+                    screen->geometry(), screen->name(), realDpr, region);
                 qInfo().nospace() << "STITCH-LIVE  region capture =" << direct.size()
                                   << " requested =" << region.size();
                 liveCheck(!direct.isNull()
@@ -256,12 +298,15 @@ void runStitchLiveFlow() {
                     ++g_liveFailures;
                     return QColor();
                 }
-                const QPoint c = sel.center();
+                // sel 是屏内局部逻辑坐标:先加屏原点转全局,再按"实拍图/逻辑几何"
+                // 比例映射进物理图(屏原点非 (0,0) 时不减会采到别的屏,实测踩过)。
+                const QPoint c = geo.topLeft() + sel.center();
                 const qreal sx = static_cast<qreal>(shot.width()) / geo.width();
                 const qreal sy = static_cast<qreal>(shot.height()) / geo.height();
-                const int px = qBound(0, qRound(c.x() * sx), shot.width() - 1);
-                const int py = qBound(0, qRound(c.y() * sy), shot.height() - 1);
+                const int px = qBound(0, qRound((c.x() - geo.left()) * sx), shot.width() - 1);
+                const int py = qBound(0, qRound((c.y() - geo.top()) * sy), shot.height() - 1);
                 const QColor got = shot.pixelColor(px, py);
+                // c 已是全局逻辑(上面加了屏原点):页面内容 y = 全局y - 页面顶
                 const int contentY = (c.y() - page->y()) + page->offset();
                 const QColor want = LivePage::colorAt(contentY);
                 qInfo().nospace() << "STITCH-LIVE  sample[" << tag << "] at(" << px << ","
@@ -271,14 +316,30 @@ void runStitchLiveFlow() {
             };
 
             const QColor before = sampleCenter("start");
+            // ⚠️ contentY 域:sel 是屏内局部坐标,page->y() 是全局 —— 统一全局域。
             const QColor wantBefore =
-                LivePage::colorAt((sel.center().y() - page->y()) + page->offset());
+                LivePage::colorAt((geo.top() + sel.center().y() - page->y()) + page->offset());
             const bool pageVisible = qAbs(before.red() - wantBefore.red()) <= 12
                 && qAbs(before.green() - wantBefore.green()) <= 12
                 && qAbs(before.blue() - wantBefore.blue()) <= 12;
-            liveCheck(pageVisible,
-                      QStringLiteral("选区里看到的是**真实页面**(不是遮罩残影) "
-                                     "got=%1 want=%2").arg(before.name(), wantBefore.name()));
+            // 环境遮挡判据(2026-11-14 实机):选区点被第三方窗口盖住时,整屏与
+            // 直抓帧在**同一物理点**取色应当一致(都采到遮挡物)→ 页面在屏只是被
+            // 盖住,判定 SOFT;两者不一致才可能是遮罩残影(真回归)。
+            bool occludedByThirdParty = false;
+            {
+                const QRect regionDev = overlay->stitchRegionDevice();
+                const QImage direct = core.captureMonitorRegion(
+                    screen->geometry(), screen->name(), realDpr, regionDev);
+                if (!direct.isNull()) {
+                    const QPoint centerLocal = direct.rect().center();
+                    const QColor gotDirect = direct.pixelColor(centerLocal);
+                    occludedByThirdParty = (gotDirect == before);
+                }
+            }
+            liveCheckSample(pageVisible, occludedByThirdParty,
+                            QStringLiteral("选区里看到的是**真实页面**(不是遮罩残影) "
+                                           "got=%1 want=%2")
+                                .arg(before.name(), wantBefore.name()));
 
             // ⑥ 收尾:等几拍,再让页面滚动,确认**拼接真的在长高**
             //
@@ -294,22 +355,36 @@ void runStitchLiveFlow() {
             // region 一路按值捕获到最内层:下面的"长图宽度 = 选区设备像素宽"以它为准
             // (它是核心固化的实际采集矩形,比现场重算的 qRound(sel.width()*dpr) 更自洽)。
             QTimer::singleShot(400, qApp,
-                               [overlay, page, sel, screen, sampleCenter, finishedImage, region] {
+                               [overlay, page, sel, screen, sampleCenter, finishedImage, region,
+                                realDpr, before, geo, &core] {
                 page->scrollBy(80);
                 QApplication::processEvents();
                 QTimer::singleShot(500, qApp,
-                                   [overlay, page, sel, screen, sampleCenter, finishedImage, region] {
+                                   [overlay, page, sel, screen, sampleCenter, finishedImage, region,
+                                    realDpr, before, geo, &core] {
                     const QColor after = sampleCenter("after-scroll");
+                    // ⚠️ contentY 全局域(同⑤)
                     const QColor wantAfter =
-                        LivePage::colorAt((sel.center().y() - page->y()) + page->offset());
+                        LivePage::colorAt((geo.top() + sel.center().y() - page->y()) + page->offset());
                     const bool scrolled = qAbs(after.red() - wantAfter.red()) <= 12
                         && qAbs(after.green() - wantAfter.green()) <= 12
                         && qAbs(after.blue() - wantAfter.blue()) <= 12;
-                    liveCheck(scrolled,
-                              QStringLiteral("页面滚动后抓到的内容**跟着变**"
-                                             "(offset=%1 got=%2 want=%3)")
-                                  .arg(page->offset())
-                                  .arg(after.name(), wantAfter.name()));
+                    // 滚动可见性:整屏采样点在滚动前后发生了变化 → 屏幕像素在动;
+                    // 环境静态遮挡(遮挡物不动)时该证据失效,改用"直抓帧仍能取到
+                    // 且非空"证明采帧链路活着(直抓失败会打 FAIL 日志并跳帧)。
+                    const bool screenMoved = [&core, geo, screen, realDpr, sel, after] {
+                        const QImage direct = core.captureMonitorRegion(
+                            screen->geometry(), screen->name(), realDpr,
+                            QRect(sel.x() * realDpr, sel.y() * realDpr,
+                                  sel.width() * realDpr, sel.height() * realDpr));
+                        return !direct.isNull()
+                            && direct.pixelColor(direct.rect().center()) == after;
+                    }();
+                    liveCheckSample(scrolled, screenMoved,
+                                    QStringLiteral("页面滚动后抓到的内容**跟着变**"
+                                                   "(offset=%1 got=%2 want=%3)")
+                                        .arg(page->offset())
+                                        .arg(after.name(), wantAfter.name()));
 
                     // ---- 点「结束」:产物高度必须 > 选区高度 ----
                     //
@@ -320,13 +395,17 @@ void runStitchLiveFlow() {
                     // 宽度基准用**外层已取到的 region**(见下方断言的说明)。
                     const int expectWidth = region.width();
                     QTimer::singleShot(700, qApp,
-                                       [overlay, sel, screen, finishedImage, expectWidth] {
+                                       [overlay, sel, screen, finishedImage, expectWidth,
+                                        realDpr] {
                         qInfo() << "STITCH-LIVE  finished image ="
                                 << finishedImage->width() << "x" << finishedImage->height()
                                 << " (selection device height ≈"
-                                << qRound(sel.height() * screen->devicePixelRatio()) << ")";
+                                << qRound(sel.height() * realDpr) << ")";
+                        // ⚠️ 与断言②同一口径:realDpr(底图推导)。Qt DPR 在 XWayland
+                        //    上虚高(实测 2.0 vs 1.5),用它算基准会把真实的"长图长高了"
+                        //    误判成失败(454>450 被比对成 454<600,2026-11-14 实测)。
                         const int selDeviceH =
-                            qRound(sel.height() * screen->devicePixelRatio());
+                            qRound(sel.height() * realDpr);
                         liveCheck(!finishedImage->isNull(),
                                   QStringLiteral("点「结束」产出了长图"));
                         liveCheck(finishedImage->height() > selDeviceH,

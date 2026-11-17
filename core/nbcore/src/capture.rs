@@ -317,32 +317,78 @@ pub fn capture_monitor_region(
         .find(|m| m.name().ok().as_deref() == Some(target.name.as_str()))
         .ok_or_else(|| AppError::Internal("目标显示器已消失".into()))?;
 
-    // 越界在 xcap 里会报 InvalidCaptureRegion;这里先给出**带数值**的可读错误,
-    // 因为该路径的典型成因是"混合 DPI 下区域按逻辑像素算了",需要数字才能定位。
-    let mw = monitor.width()?;
-    let mh = monitor.height()?;
-    if region_w > mw || region_h > mh || region_x.saturating_add(region_w) > mw
-        || region_y.saturating_add(region_h) > mh
+    // ---- 缩放屏(2026-11-14,Linux XWayland 实测):xcap 的 capture_region
+    // 吃**逻辑**坐标(monitor.width()/height() 也是逻辑),而 capture_image()
+    // 返回**物理**像素图 —— 同一类型两个入口的坐标域不一致(xcap 0.9.8 Linux
+    // 后端缺陷,实验:region_probe.rs)。拼接契约要求帧 = 选区**设备像素**,
+    // 若把逻辑图直接回给宿主,append 的逐帧宽度校验必炸;若插值放大,指纹与
+    // 像素保真都毁。故缩放屏(scale≠1)改走「整屏物理图 + 物理域裁剪」,
+    // 与 hasRegionCapture=false 的旧回退路径同一实现 —— 每帧多一次整屏拷贝
+    // (4K ≈ 33MB),但正确性优先;无缩放屏(scale==1)逻辑=物理,直抓路径
+    // 坐标域一致,保持低成本直抓。
+    let (mw, mh) = (monitor.width()?, monitor.height()?);
+    let scale = monitor.scale_factor().unwrap_or(1.0);
+    // ⚠️ 缩放分支只适用**非 Windows**:xcap 两平台的 width() 口径不同 ——
+    //   Windows = dmPelsWidth(物理像素,150% 屏 2560 报 2560),且 GDI 直抓
+    //   的坐标域就是物理,设备像素 region 可直喂(原语义,勿动);
+    //   Linux = 逻辑像素(已除 scale),capture_region 吃逻辑坐标 —— 只有
+    //   Linux 缩放屏才需要"整屏物理 + 物理裁剪"的转换。
+    let needs_logical_convert = !cfg!(windows) && !(scale > 0.9 && scale < 1.1);
+    if !needs_logical_convert {
+        // 无缩放:逻辑=物理,直抓(带可读的越界错误,xcap 原生报错不易定位)
+        if region_w > mw || region_h > mh || region_x.saturating_add(region_w) > mw
+            || region_y.saturating_add(region_h) > mh
+        {
+            return Err(AppError::InvalidInput(format!(
+                "采集区域 ({region_x},{region_y} {region_w}x{region_h}) 超出显示器 {} 范围 {mw}x{mh}(坐标须为**设备像素**且相对该屏左上角)",
+                target.name
+            )));
+        }
+        let image = monitor.capture_region(region_x, region_y, region_w, region_h)?;
+        let (width, height) = (image.width(), image.height());
+        if width != region_w || height != region_h {
+            // 后端"按请求尺寸返回"是拼接正确性的前提;不符就必须说出来。
+            return Err(AppError::Internal(format!(
+                "采集区域尺寸不符:请求 {region_w}x{region_h},实得 {width}x{height}"
+            )));
+        }
+        return Ok(CapturedImage {
+            rgba: image.into_raw(),
+            width,
+            height,
+        });
+    }
+
+    // 缩放屏:整屏物理 + crop_rgba(物理域)。
+    // ⚠️ 口径:xcap Linux 的 Monitor::width()/height() 是**逻辑**(已除 scale),
+    // capture_image() 返回**物理** —— 物理尺寸自算(逻辑 × scale,四舍五入),
+    // 并以整屏实拍尺寸为准做越界校验(理论值与实拍不一致时以实拍报错)。
+    let pw = ((mw as f32) * scale).round() as u32;
+    let ph = ((mh as f32) * scale).round() as u32;
+    if region_w > pw || region_h > ph || region_x.saturating_add(region_w) > pw
+        || region_y.saturating_add(region_h) > ph
     {
         return Err(AppError::InvalidInput(format!(
-            "采集区域 ({region_x},{region_y} {region_w}x{region_h}) 超出显示器 {} 范围 {mw}x{mh}(坐标须为**设备像素**且相对该屏左上角)",
+            "采集区域 ({region_x},{region_y} {region_w}x{region_h}) 超出显示器 {} 范围 {pw}x{ph}(坐标须为**设备像素**且相对该屏左上角)",
             target.name
         )));
     }
-
-    let image = monitor.capture_region(region_x, region_y, region_w, region_h)?;
-    let (width, height) = (image.width(), image.height());
-    if width != region_w || height != region_h {
-        // 后端"按请求尺寸返回"是拼接正确性的前提;不符就必须说出来。
+    let full = monitor.capture_image()?;
+    if full.width() != pw || full.height() != ph {
         return Err(AppError::Internal(format!(
-            "采集区域尺寸不符:请求 {region_w}x{region_h},实得 {width}x{height}"
+            "整屏物理尺寸异常:期望 {pw}x{ph},实得 {}x{}",
+            full.width(), full.height()
         )));
     }
-    Ok(CapturedImage {
-        rgba: image.into_raw(),
-        width,
-        height,
-    })
+    crop_rgba(
+        full.as_raw(),
+        full.width(),
+        full.height(),
+        region_x as i32,
+        region_y as i32,
+        region_w,
+        region_h,
+    )
 }
 
 /// 按**设备名**捕获整屏(形如 `\\.\DISPLAY1`)。

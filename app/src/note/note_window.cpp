@@ -14,6 +14,9 @@
 #include "../host/memory_probe.hpp"
 #include "../panel/core_facade.hpp"
 #include "host/window_effects.hpp"
+#ifndef Q_OS_WIN
+#include "host/session_caps.hpp"
+#endif
 
 #include <QApplication>
 #include <QClipboard>
@@ -359,9 +362,10 @@ void NoteWindow::setTopMost(bool on) {
     ::SetWindowPos(hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 #else
-    // Linux(M0b):置顶暂缓 —— 同 panel_window 的口径(X11 property M2 补;
-    // Wayland 降级;不重建窗口)。
-    qDebug() << "setTopMost: Linux 暂未接入置顶(M2/X11 property), on =" << on;
+    // Linux:置顶走 _NET_WM_STATE_ABOVE property(同 panel_window 的口径;
+    // KDE 适配落地,Wayland 原生会话降级 no-op,不重建窗口)。
+    if (!nb::setX11WindowTopMost(this, on))
+        qDebug() << "setTopMost: 当前会话不支持置顶,跳过(Wayland 降级), on =" << on;
 #endif
 }
 
@@ -624,6 +628,12 @@ void NoteWindow::expand(bool animate) {
     m_collapseTimer->stop();
     m_collapsed = false;
     saveState({{QStringLiteral("collapsed"), false}});
+#if !defined(Q_OS_WIN)
+    // 展开 = 回到屏内,不再需要越界;先复位目标位置再关 bypass(顺序不能反:
+    // 带着"仍在屏外"的坐标关掉 bypass,KWin 会立刻把它夹回来,视觉上是一次
+    // 瞬移)。见 applyWmBypassForCollapse。
+    applyWmBypassForCollapse(false);
+#endif
     startSlide(expandedPosition(), animate);
     refreshAffordances();
 }
@@ -648,9 +658,34 @@ void NoteWindow::collapse(bool animate, bool force) {
     if (m_edge == QLatin1String("none")) return;
     m_collapsed = true;
     saveState({{QStringLiteral("collapsed"), true}});
+#if !defined(Q_OS_WIN)
+    // 半隐藏要求窗口大部分在屏幕外,而 KWin 会把普通顶层窗口夹回屏内
+    // (实测:任意 x<0 被异步改写成 x=64 —— 请求后能短暂看到 -280,下一帧就回弹)。
+    // 只有 override-redirect 的位置原样生效,故**推出去之前**先切 bypass。
+    applyWmBypassForCollapse(true);
+#endif
     startSlide(collapsedPosition(), animate);
     refreshAffordances();
 }
+
+#if !defined(Q_OS_WIN)
+void NoteWindow::applyWmBypassForCollapse(bool needBeyondEdge) {
+    // 只在 X11/KWin 下有意义:Wayland 原生会话根本没有"客户端定位"这回事
+    // (main.cpp 已默认把 Wayland 会话切到 xcb,见 preferXcbOnWaylandSession),
+    // 而 X11 下 KWin 会把普通顶层窗口夹回屏内。override-redirect 是唯一让
+    // "窗口大部分在屏外"成立的机制(实测 x=-280 稳定保留)。
+    //
+    // ⚠️ setWindowFlags 在 Qt xcb 上**不重建**窗口(实测 winId 前后一致),
+    //    但会让 Qt 重新应用一次几何 —— 所以调用方必须紧跟着 move() 到目标位置,
+    //    这里的顺序约定见 collapse()/expand()。
+    const Qt::WindowType bypass = Qt::X11BypassWindowManagerHint;
+    const bool has = windowFlags().testFlag(bypass);
+    if (needBeyondEdge == has) return;
+    setWindowFlags(needBeyondEdge ? (windowFlags() | bypass)
+                                  : (windowFlags() & ~bypass));
+    show();   // setWindowFlags 会隐藏窗口,必须重新 show(winId 不变,状态不丢)
+}
+#endif
 
 void NoteWindow::setAutoHide(bool on) {
     if (m_autoHide == on) return;
@@ -772,8 +807,29 @@ void NoteWindow::setEdge(const QString& edge) {
             showTransientHint(QStringLiteral("屏幕交界处不做自动收起"));
         }
     }
+    // ⚠️ 顺序:先落库、**再**起动画。
+    //
+    // startSlide 是 140ms 的 QPropertyAnimation,刚调用时窗口还在**起点**;
+    // 若先 startSlide 再 saveGeometry,存下来的就是动画第 0 帧的坐标,而窗口
+    // 随后才滑到展开位置 —— 重启/读库拿到的位置与实际显示不一致。
+    //
+    // 实测症状(2026-11-17):--note-flow 的 STEP2a 反复出现「库中 x/y = 1571,1711
+    // 或 1098,636,而窗口实际在 1003,421」—— 那两个值是**上一步贴边动画的
+    // 中间帧**被存进了库,覆盖了随后拖动结束时正确写入的 1003,421。
+    //
+    // 落库口径:期望位置 = expandedPosition()(即动画终点),它就是这次贴边
+    // 之后窗口应该待的地方。
+    if (!m_collapsed) {
+        adoptScreenUnderWindow();
+        const QPoint targetPos = expandedPosition();
+        saveState({{QStringLiteral("x"), targetPos.x()},
+                   {QStringLiteral("y"), targetPos.y()},
+                   {QStringLiteral("w"), width() - 2 * kNoteShadowMargin},
+                   {QStringLiteral("h"), height() - 2 * kNoteShadowMargin}});
+    } else {
+        saveGeometry();   // 收起态没有展开动画,按当前几何存即可
+    }
     startSlide(expandedPosition(), true);
-    saveGeometry();
     refreshAffordances();
     emit stateChanged(m_id);
 }
@@ -813,6 +869,20 @@ qint64 NoteWindow::memoryBytes() const {
 // ---- 交互:拖动 / 缩放 / 菜单 / 键盘 ----
 
 void NoteWindow::beginDrag(const QPoint& globalPos) {
+    // ⚠️ 必须**先停滑入动画再起拖**(2026-11-14,Linux 实测"贴屏后拖不动"):
+    //    贴边收起的便签靠 enterEvent 展开 —— startSlide 的 140ms pos 动画还在跑,
+    //    用户此刻按住标题条拖动,dragTo 的 move(next) 与动画对同一 "pos" 属性
+    //    逐帧互相覆盖:窗口被动画拽回吸附侧,表现为"拖不动/抖一下弹回去"。
+    //    Windows 上为什么没暴露:展开动画通常已在用户按下前结束(时序差),
+    //    Linux + KWin 下 enter→press 的间隔更短(合成器转发延迟),冲突概率大增。
+    //    startSlide 内部已有"独占动画"处理,这里走同一条路径清场。
+    if (m_slide) {
+        m_slide->disconnect(this);
+        m_slide->stop();
+        m_slide->deleteLater();
+        m_slide = nullptr;
+    }
+    m_sliding = false;
     m_dragging = true;
     m_collapseTimer->stop();
     m_dragOffset = globalPos - pos();
@@ -928,8 +998,12 @@ void NoteWindow::enterEvent(QEnterEvent* e) {
     qDebug() << "note-enter" << m_id.left(8) << "collapsed:" << m_collapsed
              << "geo:" << geometry();
     m_collapseTimer->stop();
-    // 收起态:鼠标进入拉手立即滑回(docs/20 §6.3)
-    if (m_collapsed) expand();
+    // 收起态:鼠标进入拉手立即滑回(docs/20 §6.3)。
+    // ⚠️ animate=false(2026-11-14):贴屏便签的"拖不动"第二根因 —— 用户按住
+    //    sliver 展开时,140ms 动画里窗口在移动,press 的局部坐标随之漂移,
+    //    可能落在标题条判定之外 → beginDrag 不触发 → 拖不动。立即就位后
+    //    窗口静止,press 坐标稳定可判。展开动画的视觉增益远小于此代价。
+    if (m_collapsed) expand(/*animate=*/false);
     QWidget::enterEvent(e);
 }
 

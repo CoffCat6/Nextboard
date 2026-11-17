@@ -406,11 +406,17 @@ mod tests {
 
     #[test]
     fn backend_and_language_parsing() {
-        // 后端:大小写/别名容错,未知值回退系统引擎
-        assert_eq!(Backend::parse("system"), Backend::System);
-        assert_eq!(Backend::parse("WINDOWS"), Backend::System);
-        assert_eq!(Backend::parse("  windows "), Backend::System);
-        assert_eq!(Backend::parse("paddle"), Backend::System);
+        // 后端:大小写/别名容错;未知值与 Windows 专属取值("system"/"windows")
+        // 归一到平台默认引擎(docs/29 §5.4 B1:System 仅 Windows,其余 RapidOCR)。
+        assert_eq!(Backend::parse("system"), Backend::default_backend());
+        assert_eq!(Backend::parse("WINDOWS"), Backend::default_backend());
+        assert_eq!(Backend::parse("  windows "), Backend::default_backend());
+        assert_eq!(Backend::parse("paddle"), Backend::default_backend());
+        // 平台默认引擎本身:Windows=System,其余=RapidOcr
+        #[cfg(windows)]
+        assert_eq!(Backend::default_backend(), Backend::System);
+        #[cfg(not(windows))]
+        assert_eq!(Backend::default_backend(), Backend::RapidOcr);
         // 语言:空/auto 走自动链,其余为固定标签
         assert_eq!(LanguageChoice::parse(""), LanguageChoice::Auto);
         assert_eq!(LanguageChoice::parse("AUTO"), LanguageChoice::Auto);

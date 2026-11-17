@@ -520,20 +520,50 @@ pub struct HotkeyMap {
     // 三个动作由截图工具栏按钮承担,不再有全局热键。旧配置残留键被 serde 容错忽略。
 }
 
+impl HotkeyMap {
+    /// 平台默认组合键(2026-11-14 Linux 实测后拆分)。
+    ///
+    /// ⚠️ 为什么 Linux 不能沿用 Windows 默认:Ctrl+Shift+{V,A,Q,P,T} 在 KDE
+    ///    Plasma 上**全部**被系统/常见组件占用(实测五键 XGrabKey 全部 BadAccess
+    ///    —— Klipper 剪贴板历史、截图、终端恢复标签等),注册全部失败,全局
+    ///    热键一个都不可用。改用 Meta( Super)系:Linux 桌面惯例把 Meta 留给
+    ///    用户自绑应用级快捷键,冲突面最小;X11 Mod4Mask 可正常抓取。
+    ///    Windows 保持原默认不变(Snipaste 惯例,Ctrl+Shift 系在 Windows 无冲突)。
+    ///    只影响**首次生成的默认值**:用户存过设置后不受影响(配置跨平台搬移
+    ///    时以存过的值为准,不会被本函数改写)。
+    fn platform_defaults() -> Self {
+        if cfg!(windows) {
+            Self {
+                toggle_main: "Ctrl+Shift+V".into(),
+                capture_region: "Ctrl+Shift+A".into(),
+                capture_fullscreen: "Ctrl+Shift+Q".into(),
+                pin_latest: "Ctrl+Shift+P".into(),
+                open_translate: "Ctrl+Shift+T".into(),
+                capture_delayed: String::new(),
+            }
+        } else {
+            // Meta+Alt 系(2026-11-14 二改):Meta+Shift 在 KDE 上仍与部分组合冲突
+            // (用户实测 Meta+Shift+A 被占),改用双修饰 Meta+Alt —— KDE 桌面几乎
+            // 不预绑"双修饰+字母"的组合,冲突面进一步收窄。
+            Self {
+                toggle_main: "Meta+Alt+V".into(),
+                capture_region: "Meta+Alt+A".into(),
+                capture_fullscreen: "Meta+Alt+Q".into(),
+                pin_latest: "Meta+Alt+P".into(),
+                open_translate: "Meta+Alt+T".into(),
+                capture_delayed: String::new(),
+            }
+        }
+    }
+}
+
 impl Default for HotkeyMap {
     fn default() -> Self {
-        Self {
-            toggle_main: "Ctrl+Shift+V".into(),
-            capture_region: "Ctrl+Shift+A".into(),
-            capture_fullscreen: "Ctrl+Shift+Q".into(),
-            pin_latest: "Ctrl+Shift+P".into(),
-            open_translate: "Ctrl+Shift+T".into(),
-            // 与既有 5 个默认键均不冲突（V/A/Q/P/T）
-            // 新增动作不预置组合键：空串 = 不绑定，用户想用再自己录
-            capture_delayed: String::new(),
-            // ⚠️ capture_translate("Ctrl+Shift+E")/capture_ocr/capture_scrolling
-            // ("Ctrl+Shift+L")已随动作移除(2026-11-01):工具栏已承担这三项。
-        }
+        Self::platform_defaults()
+        // 与既有 5 个默认键均不冲突(V/A/Q/P/T;Linux 走 Meta 系)
+        // 新增动作不预置组合键:空串 = 不绑定,用户想用再自己录
+        // ⚠️ capture_translate("Ctrl+Shift+E")/capture_ocr/capture_scrolling
+        // ("Ctrl+Shift+L")已随动作移除(2026-11-01):工具栏已承担这三项。
     }
 }
 
@@ -1566,8 +1596,11 @@ mod tests {
         migrate_legacy_hotkeys(&mut value);
         let settings: Settings = serde_json::from_value(value).unwrap();
         assert_eq!(settings.hotkeys.toggle_main, "Alt+A");
-        assert_eq!(settings.hotkeys.capture_region, "Ctrl+Shift+A");
-        assert_eq!(settings.hotkeys.capture_fullscreen, "Ctrl+Shift+Q");
+        // 其余两个动作取"平台默认"(2026-11-14 起 Linux 走 Meta 系,Windows 保持
+        // Ctrl+Shift 系),与 HotkeyMap::default() 同源比较才不随平台漂移。
+        let defaults = HotkeyMap::default();
+        assert_eq!(settings.hotkeys.capture_region, defaults.capture_region);
+        assert_eq!(settings.hotkeys.capture_fullscreen, defaults.capture_fullscreen);
     }
 
     #[test]
@@ -2007,11 +2040,29 @@ mod tests {
     #[test]
     fn hotkey_map_get_maps_actions() {
         let map = HotkeyMap::default();
-        assert_eq!(map.get(HotkeyAction::ToggleMain), "Ctrl+Shift+V");
-        assert_eq!(map.get(HotkeyAction::CaptureRegion), "Ctrl+Shift+A");
-        assert_eq!(map.get(HotkeyAction::CaptureFullscreen), "Ctrl+Shift+Q");
-        assert_eq!(map.get(HotkeyAction::PinLatest), "Ctrl+Shift+P");
-        assert_eq!(map.get(HotkeyAction::OpenTranslate), "Ctrl+Shift+T");
+        // 平台默认(Linux=Meta 系,Windows=Ctrl+Shift 系):与 platform_defaults()
+        // 同源断言,另显式钉住"每个平台的五键互不相同且修饰键合法"。
+        let win = HotkeyMap {
+            toggle_main: "Ctrl+Shift+V".into(),
+            capture_region: "Ctrl+Shift+A".into(),
+            capture_fullscreen: "Ctrl+Shift+Q".into(),
+            pin_latest: "Ctrl+Shift+P".into(),
+            open_translate: "Ctrl+Shift+T".into(),
+            capture_delayed: String::new(),
+        };
+        let expect = if cfg!(windows) { win } else { HotkeyMap {
+            toggle_main: "Meta+Alt+V".into(),
+            capture_region: "Meta+Alt+A".into(),
+            capture_fullscreen: "Meta+Alt+Q".into(),
+            pin_latest: "Meta+Alt+P".into(),
+            open_translate: "Meta+Alt+T".into(),
+            capture_delayed: String::new(),
+        } };
+        assert_eq!(map.get(HotkeyAction::ToggleMain), expect.toggle_main);
+        assert_eq!(map.get(HotkeyAction::CaptureRegion), expect.capture_region);
+        assert_eq!(map.get(HotkeyAction::CaptureFullscreen), expect.capture_fullscreen);
+        assert_eq!(map.get(HotkeyAction::PinLatest), expect.pin_latest);
+        assert_eq!(map.get(HotkeyAction::OpenTranslate), expect.open_translate);
         // 新增动作默认不绑定（由用户决定是否录）
         assert_eq!(map.get(HotkeyAction::CaptureDelayed), "");
         // 截图翻译/取字/长截图三动作已移除(2026-11-01):由截图工具栏按钮承担。
@@ -2035,7 +2086,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(settings.hotkeys.toggle_main, "Alt+A");
-        assert_eq!(settings.hotkeys.pin_latest, "Ctrl+Shift+P");
+        // 未提供的 pinLatest 补平台默认(与 HotkeyMap::default() 同源)
+        assert_eq!(settings.hotkeys.pin_latest, HotkeyMap::default().pin_latest);
         // regionAutoConfirm 已移除(2026-11-01):框选恒浮出工具栏。旧配置里的
         // regionAutoConfirm 键被 serde 容错忽略,读入不报错 —— 这里隐式验证了这一点
         // (若加了 deny_unknown_fields,本 from_value 会直接 Err)。
@@ -2071,7 +2123,7 @@ mod tests {
         assert_eq!(settings.translate_timeout_secs, 30);
         assert_eq!(settings.proxy.mode, "system", "默认跟随系统代理");
         assert!(settings.proxy.manual.host.is_empty());
-        assert_eq!(settings.hotkeys.open_translate, "Ctrl+Shift+T");
+        assert_eq!(settings.hotkeys.open_translate, HotkeyMap::default().open_translate);
         assert_eq!(
             settings.translate_microsoft.endpoint, "https://edge.microsoft.com/translate",
             "默认中国版端点"
@@ -2403,9 +2455,10 @@ mod tests {
             assert!(ocr_backend::is_supported(value), "{value} 应被白名单接受");
         }
 
-        // 既有别名
-        assert_eq!(Backend::parse("system"), Backend::System);
-        assert_eq!(Backend::parse("windows"), Backend::System);
+        // 既有别名:"system"/"windows" 是 Windows 专属取值,非 Windows 平台
+        // 由 parse 归一到平台默认(docs/29 §5.4 B1),不得当作未知值回退告警。
+        assert_eq!(Backend::parse("system"), Backend::default_backend());
+        assert_eq!(Backend::parse("windows"), Backend::default_backend());
         // 新增后端:parse 必须认识,否则会静默回退 System(跑内置引擎)
         assert_eq!(
             Backend::parse("rapidocr"),

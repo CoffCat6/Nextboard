@@ -12,9 +12,11 @@
 
 #if defined(Q_OS_WIN)
 #include <windows.h>
-#else
+#elif defined(NB_HAVE_XTEST)
 // Linux(M3):XTest 注入 + 前台 PID 检查(EWMH)。fail-safe 原则见
 // pasteToForegroundIfEnabled 的 Linux 分支注释。
+// 仅在 CMake 检测到 libXtst(NB_HAVE_XTEST)时编译;无 libXtst 的构建走
+// pasteToForegroundIfEnabled 的"仅复制"降级分支,不引用任何 X11 符号。
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
@@ -82,7 +84,7 @@ void sendCtrlV() {
         qInfo() << "auto-paste: 已投出 Ctrl+V(按下/抬起分两批)";
     }
 }
-#else
+#elif defined(NB_HAVE_XTEST)
     // Linux(M3):XTest 注入(自有 X 连接;Wayland 原生会话无注入能力 → 跳过)。
     void sendCtrlV(Display* d) {
         const KeyCode vkc = XKeysymToKeycode(d, XK_v);

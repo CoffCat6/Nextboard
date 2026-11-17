@@ -373,7 +373,8 @@ QImage CoreBridge::captureMonitorRegion(const QRect& geo, const QString& name, q
 }
 
 bool CoreBridge::stitchBegin(const QString& session, QScreen* screen, const QRect& regionDevice,
-                            int maxHeight, qint64 maxBytes, int overlapRatio, QString* error) {
+                            int maxHeight, qint64 maxBytes, int overlapRatio, QString* error,
+                            qreal dprHint) {
     QMutexLocker ffiLock(&m_ffiMutex);
     if (!m_stitchBegin || !m_freeString) {
         if (error) *error = QStringLiteral("当前 nbcore.dll 没有 nb_stitch_begin(核心版本过旧)");
@@ -393,7 +394,8 @@ bool CoreBridge::stitchBegin(const QString& session, QScreen* screen, const QRec
         nameUtf8.constData(),
         regionDevice.x(), regionDevice.y(),
         static_cast<unsigned>(regionDevice.width()), static_cast<unsigned>(regionDevice.height()),
-        static_cast<float>(screen ? screen->devicePixelRatio() : 1.0),
+        static_cast<float>(dprHint > 0.0 ? dprHint
+                                         : (screen ? screen->devicePixelRatio() : 1.0)),
         static_cast<long long>(maxHeight), static_cast<long long>(maxBytes),
         static_cast<long long>(overlapRatio),
         &err);

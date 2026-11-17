@@ -166,6 +166,11 @@ public:
     /// 进入采集时固化,采集期只读 —— 这是长截图唯一的坐标真值。
     QRect stitchRegionDevice() const { return m_stitchRegionDevice; }
 
+    /// 本屏真实的"物理/逻辑"比例:从底图实拍尺寸推导(见 cpp 实现),
+    /// 不信 QScreen::devicePixelRatio() —— XWayland 混合 DPI 下两者脱节。
+    /// 放 public:长截图采帧 lambda(非本类成员)也要用同一口径喂核心配对。
+    qreal dpr() const;
+
     /// 采集期是否已隐藏遮罩(遮罩不可见时它不能画自己的面板)。
     bool stitchOverlayHidden() const { return m_stitchOverlayHidden; }
 
@@ -248,7 +253,6 @@ private:
         Inside,
     };
 
-    qreal dpr() const;
     /// 选区换算为**本屏相对**物理像素(原点 = 本屏左上角;核心裁剪/长截图 begin
     /// 的契约口径)。⚠️ 不是虚拟桌面绝对坐标 —— 混用就是"非主屏截屏丢失"的根因。
     QRect selectionPhysical() const;

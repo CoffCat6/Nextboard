@@ -80,7 +80,30 @@ docs/design.md、phase5–11、memory-optimization 中的真机踩坑结论全�
 
 ## 快速开始
 
-**一键构建**(推荐,自动完成 core → app → 部署):
+### Linux(KDE / X11)
+
+```bash
+./build.sh            # core(cargo→libnbcore.so)+ app(cmake+ninja)全量构建
+./build.sh core       # 只构建 nbcore
+./build.sh app        # 只构建 nextboard(需 Qt6 ≥ 6.5 开发包)
+```
+
+产物 `build-linux/nextboard`(libnbcore.so / onnxruntime / OCR 模型由脚本同目录部署)。
+依赖与打包见 [docs/29-linux-migration.md](./docs/29-linux-migration.md)(`packaging/build-packages.sh`
+产出 AppImage + deb)。
+
+**会话后端**:Wayland 会话(Plasma/GNOME)下程序**默认走 XWayland(xcb)** ——
+xdg-shell 协议不允许客户端设置顶层窗口位置,否则便签拖动/吸附/半隐藏、面板摆位、
+贴图定位全部失效(docs/29 K13)。想用原生 Wayland 跑(热键走 GlobalShortcuts portal,
+但上述定位能力不可用)时,显式指定:
+
+```bash
+QT_QPA_PLATFORM=wayland ./build-linux/nextboard     # 或 ./build-linux/nextboard --native-wayland
+```
+
+截图**不受**该切换影响:xcap 按 `XDG_SESSION_TYPE`/`WAYLAND_DISPLAY` 自行选路。
+
+**一键构建**(Windows,推荐,自动完成 core → app → 部署):
 
 ```powershell
 cd D:\3project\rust\Nextboard

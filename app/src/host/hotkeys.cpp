@@ -2,6 +2,10 @@
 #include "panel/core_facade.hpp"
 #include "panel/panel_window.hpp"
 #include "host/core_bridge.hpp"
+#ifndef Q_OS_WIN
+#include "host/hotkey_portal.hpp"
+#include "host/session_caps.hpp"
+#endif
 #include "capture/capture_session.hpp"
 
 #include <QAbstractNativeEventFilter>
@@ -30,6 +34,7 @@
 
 #include <QHash>
 #include <QMutex>
+#include <QPointer>
 #include <QQueue>
 #include <QSharedPointer>
 #include <QWaitCondition>
@@ -66,7 +71,9 @@ bool parseComboImpl(const QString& combo, unsigned* modifiers, unsigned* vk) {
         if (part == "ctrl") mods |= MOD_CONTROL;
         else if (part == "shift") mods |= MOD_SHIFT;
         else if (part == "alt") mods |= MOD_ALT;
-        else if (part == "win") mods |= MOD_WIN;
+        // Meta/Super 别名(2026-11-14):Linux 默认组合键用 "Meta+…"(KDE 惯例,
+        // 避开 Ctrl+Shift 系被系统占用),与录制器产出的 "Win+…" 同指一个修饰键。
+        else if (part == "win" || part == "meta" || part == "super") mods |= MOD_WIN;
         else if (part.length() == 1) {
             // VkKeyScanW 失败返回 -1,LOBYTE(-1) == 0xFF —— 一个"看起来合法"的
             // 虚拟键码,于是 parseCombo 通过、RegisterHotKey 失败,最终文案变成
@@ -96,7 +103,9 @@ bool parseComboImpl(const QString& combo, unsigned* modifiers, unsigned* vk) {
         if (part == "ctrl") mods |= ControlMask;
         else if (part == "shift") mods |= ShiftMask;
         else if (part == "alt") mods |= Mod1Mask;
-        else if (part == "win") mods |= Mod4Mask;
+        // Meta/Super 别名(2026-11-14):Linux 默认组合键 "Meta+…" 与录制器产出的
+        // "Win+…" 同指 Mod4(Super 键);KDE 的显示惯例是 Meta/Super。
+        else if (part == "win" || part == "meta" || part == "super") mods |= Mod4Mask;
         else if (part.length() == 1) {
             // 与 Windows 分支同一防坑:解析不出的字符走"格式非法",不留模糊键
             const KeySym sym = XStringToKeysym(part.toUpper().toUtf8().constData());
@@ -150,15 +159,47 @@ std::once_flag g_x11Once;
 constexpr unsigned kLockCombos[] = {0u, Mod2Mask, LockMask, Mod2Mask | LockMask};
 constexpr unsigned kModsMask = ControlMask | ShiftMask | Mod1Mask | Mod4Mask;
 
+/// grabWithLocks 执行期间是否收到 BadAccess(由错误处理器置位;线程内单飞,无竞争)。
+thread_local bool s_x11GrabBadAccess = false;
+
+/// 本线程连接的 X 错误吸收器(2026-11-14 修,崩溃栈见 docs/29 K6 复勘):
+/// BadAccess(组合键被其它程序占用)是**异步**错误 —— XGrabKey 本身只把请求
+/// 入队,错误在后续 XSync 的应答流里到达。Xlib 的**默认**错误处理器是
+/// _XDefaultError → exit():不装 handler,grabWithLocks 想返回 false 的设计
+/// 完全落空,整个进程直接被杀 —— 而且死在 exit 的静态析构里(Qt 全局状态
+/// 半拆卸 + 本线程日志路径),现场是"随机 SIGSEGV/SIGABRT",正是 K6 记录的
+/// "退出期堆损坏"的真正面目:不是退出期问题,是启动期 X 错误杀进程的连带现场。
+///
+/// 仅作用于热键线程的自有连接(XSetErrorHandler 是 per-display 状态);错误
+/// 细节记进日志,成败判定靠 grabWithLocks 的错误标志(见下)。
+int x11HotkeyErrorHandler(Display* d, XErrorEvent* ev) {
+    if (ev && ev->error_code == BadAccess) {
+        s_x11GrabBadAccess = true;
+        qWarning() << "X11 热键:抓键被拒(BadAccess),组合键可能已被其它程序占用"
+                   << "(request_code =" << ev->request_code << ")";
+        return 0;   // 已处理:吞掉错误,XSync 不再触发默认 handler
+    }
+    qWarning() << "X11 热键线程:X 错误(未吸收)"
+               << "code =" << (ev ? static_cast<int>(ev->error_code) : -1)
+               << "request =" << (ev ? static_cast<int>(ev->request_code) : -1);
+    return 0;   // 同样吞掉:热键线程绝不该有能力杀死整个宿主
+}
+
 /// 锁位组合全抓(NumLock/CapsLock 开着时组合键才不失灵);任一被占即整体失败。
+///
+/// 成败判据 = 返回值(请求入队失败,几乎不会发生)**或** BadAccess 错误标志:
+/// X11 协议里 XGrabKey 的"成功"只代表请求已入队,真正的占用拒绝以异步错误
+/// 形式到达 —— 只看返回值会在"组合键已被占"时误判成功,事件永远不来。
 bool grabWithLocks(Display* d, unsigned kc, unsigned mods) {
+    s_x11GrabBadAccess = false;
     bool ok = true;
     for (const unsigned lock : kLockCombos) {
         if (XGrabKey(d, static_cast<int>(kc), mods | lock,
                      DefaultRootWindow(d), True, GrabModeAsync, GrabModeAsync) == 0)
             ok = false;
     }
-    XSync(d, False);
+    XSync(d, False);   // 错误在此到达;BadAccess 已被 handler 吸收为标志位
+    if (s_x11GrabBadAccess) ok = false;
     if (!ok) {
         for (const unsigned lock : kLockCombos)
             XUngrabKey(d, static_cast<int>(kc), mods | lock, DefaultRootWindow(d));
@@ -175,6 +216,10 @@ void ungrabWithLocks(Display* d, unsigned kc, unsigned mods) {
 
 void x11_hotkey_thread() {
     Display* d = XOpenDisplay(nullptr);
+    if (d) {
+        // 必须在第一次抓键之前装好:默认 handler 的 exit() 就是本次修复的靶心。
+        XSetErrorHandler(x11HotkeyErrorHandler);
+    }
     if (!d) {
         QMutexLocker l(&g_x11Mutex);
         qWarning() << "X11 热键线程: XOpenDisplay 失败,全局热键不可用";
@@ -412,6 +457,8 @@ Hotkeys::~Hotkeys() {
             if (g_x11Owner == this) g_x11Owner = nullptr;
         }
     }
+    // portal 腿:parent = this,随 QObject 树析构;DBus 连接在 HotkeyPortal 的
+    // connect 上,进程退出场景无需显式 CloseSession(portal 侧随 Bus name 消亡)。
 #endif
     // ⚠️ 顺序很重要:显式摘掉过滤器,**再**让 m_filter 析构。
     //    HotkeyFilter 的析构里也做了一次(冗余保险),但这里显式摘更清楚 ——
@@ -451,6 +498,52 @@ void Hotkeys::applyFromSettings() {
         {Action::OpenTranslate, "openTranslate"},
         {Action::CaptureDelayed, "captureDelayed"},
     };
+#ifndef Q_OS_WIN
+    // Wayland 原生会话(KDE 适配):portal 腿优先 —— XGrabKey 只对 XWayland 侧
+    // 焦点生效,KWin 自家 Wayland 窗口持焦时按了没反应。portal 绑定走 KDE 系统
+    // 对话框(用户确认一次,全局生效);确认/失败/取消都回落 X11 腿(降级契约)。
+    if (!m_portal) {
+        m_portal = new HotkeyPortal(this);
+        connect(m_portal, &HotkeyPortal::fired, this, &Hotkeys::hotkeyFired);
+        connect(m_portal, &HotkeyPortal::bound, this, [this](int count) {
+            m_portalActive = true;
+            qInfo() << "portal 全局热键已绑定:" << count << "项(KDE GlobalShortcuts)";
+            // 防双触发:portal 生效后解除全部 X11 抓键(本进程层面;X11 腿的
+            // 注册表一并清空,m_registered 保留 —— portal 的 id 也在里面)。
+            if (g_x11Owner) {
+                auto cmd = QSharedPointer<X11HotkeyCmd>::create();
+                cmd->kind = X11HotkeyCmd::UngrabAll;
+                {
+                    QMutexLocker l(&g_x11Mutex);
+                    g_x11Cmds.enqueue(cmd);
+                    QDeadlineTimer dl(2000);
+                    while (!cmd->done && !dl.hasExpired()) g_x11Cond.wait(&g_x11Mutex, dl);
+                }
+            }
+            m_registered.clear();
+        });
+        connect(m_portal, &HotkeyPortal::failed, this, [this](const QString& reason) {
+            m_portalActive = false;
+            qInfo() << "portal 热键腿未启用,回落 X11(XWayland):" << reason;
+        });
+    }
+    if (HotkeyPortal::waylandNativeSession() && m_portal->available()) {
+        QList<QPair<QString, int>> combos;
+        for (auto it = names.constBegin(); it != names.constEnd(); ++it) {
+            const QString combo = hotkeys.value(it.value()).toString();
+            if (!combo.isEmpty()) combos.append({combo, static_cast<int>(it.key())});
+        }
+        if (!combos.isEmpty()) {
+            // 延迟到面板首次上屏:KWin 经首个映射的 xdg_toplevel 才知道 app_id,
+            // --hidden 静默启动没有任何 surface → portal 立即报 "An app id is
+            // required"(实测)。首次 show 后用户也在场,KDE 确认对话框可见。
+            bindPortalWhenPanelShown(combos);
+            return;
+        }
+    } else if (HotkeyPortal::waylandNativeSession()) {
+        qInfo() << "portal 服务不可达,全局热键走 X11 腿(仅 XWayland 焦点有效)";
+    }
+#endif
     for (auto it = names.constBegin(); it != names.constEnd(); ++it) {
         const QString combo = hotkeys.value(it.value()).toString();
         if (!combo.isEmpty()) registerAction(it.key(), combo);
@@ -462,6 +555,30 @@ void Hotkeys::applyFromSettings() {
             QStringLiteral("快捷键不可用:%1").arg(m_failures.join(QStringLiteral("、"))));
     }
 }
+
+#ifndef Q_OS_WIN
+void Hotkeys::bindPortalWhenPanelShown(const QList<QPair<QString, int>>& combos) {
+    if (m_portalDeferred) return;   // 重应用:复用已挂的 Show 监听,只换 combos
+    m_portalDeferred = true;
+    m_portalPending = combos;
+    // PanelWindow 首次 show() 后 app_id 才随 xdg_toplevel 提交给 KWin
+    // (QWidget 没有 visibleChanged 信号,装事件过滤器等 QEvent::Show)。
+    m_panel.installEventFilter(this);
+}
+
+bool Hotkeys::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == &m_panel && event->type() == QEvent::Show && m_portalDeferred
+        && !m_portalActive && !m_portalPending.isEmpty()) {
+        m_panel.removeEventFilter(this);
+        const auto combos = m_portalPending;
+        m_portalPending.clear();
+        qInfo() << "面板首次上屏,发起 portal 全局热键绑定(" << combos.size() << "项;"
+                << "KDE 将弹确认对话框)";
+        m_portal->bind(combos);
+    }
+    return QObject::eventFilter(watched, event);
+}
+#endif
 
 void Hotkeys::registerAction(Action action, const QString& combo) {
 #if !defined(Q_OS_WIN)

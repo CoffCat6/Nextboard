@@ -2,6 +2,9 @@
 
 #include "host/window_effects.hpp"
 #include "host/memory_probe.hpp"
+#ifndef Q_OS_WIN
+#include "host/session_caps.hpp"
+#endif
 #include "panel/qml_bootstrap.hpp"
 
 #include <QCursor>
@@ -120,11 +123,11 @@ void PanelWindow::applyTopmost() {
     ::SetWindowPos(m_cachedHwnd, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 #else
-    // Linux(M0b):置顶暂缓 —— X11 走 _NET_WM_STATE_ABOVE property(免重建,
-    // M2 补),Wayland 无全局置顶(降级);setWindowFlag 会重建窗口,两平台
-    // 都不采用(理由同上)。
-    Q_UNUSED(topmost);
-    qDebug() << "applyTopmost: Linux 暂未接入置顶(M2/X11 property)";
+    // Linux:置顶走 _NET_WM_STATE_ABOVE property(KDE 适配,补 M2 欠账)。
+    // 免重建窗口 —— setWindowFlag 会销毁重建,理由同上;Wayland 原生会话无
+    // 全局置顶协议,助手内部 no-op(能力判定见 session_caps.cpp)。
+    if (!nb::setX11WindowTopMost(this, topmost))
+        qDebug() << "applyTopmost: 当前会话不支持置顶,跳过(Wayland 降级)";
 #endif
 }
 

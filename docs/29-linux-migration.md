@@ -290,6 +290,17 @@ Wayland 原生截图/PipeWire 作为二期评估项(取决于 xcap 上游或自�
 > ② 分发 = **AppImage 先行**(便携布局同构,零数据迁移),deb 二期;
 > ③ 智能框选元素级 = **二期**(AT-SPI2),一期只做窗口级 + 手动框选兜底。
 > 三项均直接约束 §5.2/§5.3 的接口形态:热键接口必须是回调式(portal 参与降级链),`app_paths` 必须支持双布局。
+>
+> **④ 落地补充(2026-11-17):Wayland 会话默认走 XWayland(xcb)。**
+> ①的"Wayland 能力探测降级"在实践中撞上一条协议硬约束:**xdg-shell 没有设置顶层
+> 窗口位置的请求**,合成器无视客户端 `move()` —— 便签拖动/吸附/半隐藏、面板摆位、
+> 贴图定位**整类**失效(像素级实证见 §9.1 K13)。这些不是"能力探测"能兜住的,
+> 是产品核心交互。故 `main.cpp` 的 `preferXcbOnWaylandSession()` 在 QApplication
+> 构造前把 Wayland 会话切到 xcb:窗口仍由 KWin 合成,定位/热键/自动粘贴全部可用。
+> 显式设 `QT_QPA_PLATFORM` 或传 `--native-wayland` 时尊重用户选择(原生会话下
+> 热键走 GlobalShortcuts portal,但定位能力不可用)。
+> **截图不受该切换影响**:xcap 按 `XDG_SESSION_TYPE`/`WAYLAND_DISPLAY` 自行选路,
+> 与 Qt 的 QPA 插件无关(实测三屏物理尺寸全部正确)。
 
 ### 8.3 第一步执行计划(2026-11-03 定:**先消不确定性,零代码改动**)
 
@@ -359,6 +370,9 @@ Wayland 原生截图/PipeWire 作为二期评估项(取决于 xcap 上游或自�
 | K10 | 测试 VM 注入键全灭(xdotool/XTest 不达、XGrabKey 零事件) | **xfce4-screensaver 未锁屏也用被动抓取吃掉全部键盘注入**(2026-11-08 逐个击破:杀之 KeyPress 立达;xev 每键 `FocusOut NotifyGrab` 舞步消失;xfwm4/xfsettingsd 已排除) | 测试 VM 移除该包(vm_capture.sh 已自动处理);真实用户机锁屏器仅锁屏态抓取,不影响日常 |
 | K11 | ~~auto-paste fail-safe 误拒(xfwm4)~~ **已解决(2026-11-08)** | **根因 = 焦点竞态 + 口径差**:面板 hide 后 X 焦点按 RevertToPointerRoot 回退,xfwm4 可整秒不设显式焦点——`XGetInputFocus` 单发(+80ms)必得 PointerRoot → 拒注;而 xdotool 探针会把 PointerRoot 解析到指针下窗口(同一时刻"看得到" mousepad) | `resolveForegroundPid`:① `_NET_ACTIVE_WINDOW` 优先(WM 权威口径)→ ② PointerRoot 时按指针解析 + 沿框架向上爬找 `_NET_WM_PID`;外加 ≤1s 焦点就绪轮询。fail-safe 语义不变(绝不盲注)。E2E 铁证:清空文档后文本凭空重现 + `已投出 Ctrl+V(XTest)` 日志 | |
 | K12 | ~~翻译 panic:nb_call 执行异常(panic 已拦截)~~ **已解决(2026-11-08)** | **根因 = ureq 3.4 的 TLS provider 默认永远是 Rustls**(源码 `#[default]` 标注;`NativeTls` 注明 "never picked up automatically")——只开 native-tls feature 不在 Agent 里显式设置时,**任何 https 请求都 panic**。Linux 翻译(microsoft edge)首发 https 才爆出;**Windows 的 SOCKS5+https 同样埋雷**(此前 E2E 全是 http:// fixture)。panic 拦截器只回固定文案,真因靠 stderr 的默认 panic 钩子拿到(RUST_BACKTRACE=1 + ctypes 探针复现) | ① `socks.rs::tls_provider()` 平台助手(if cfg!(windows) NativeTls else Rustls),两条 ureq 传输的 Agent 都显式 `.tls_config(TlsConfig::builder().provider(...).build())`;② Cargo.toml **按平台拆 feature**:Windows=native-tls(schannel,免 NASM——rustls/ring 在 MSVC 上要 NASM)、非 Windows=rustls(免 openssl,M4 打包减负)。探针:hello world→你好,世界(475ms);Windows 408/0 | |
+| **K13** | **Wayland 原生会话下客户端定位整类失效**(便签拖动/吸附/半隐藏、面板摆位、贴图定位) | **协议层决定**:xdg-shell 没有"设置顶层窗口位置"这条请求,合成器无视客户端 `move()`。像素级实证:500x400 色块 `move(1200,300)` 前后两次整屏截图 bbox **逐像素一致**;改 `QT_QPA_PLATFORM=xcb` 后精确右移 298px。⚠️ Qt 的 `pos()` 在两种后端下都返回请求值,**只有截图像素能证伪** —— `--note-flow` 长期"全绿"正是因为断言的是 Qt 内部值 | **已解决(2026-11-17)**:`main.cpp` 的 `preferXcbOnWaylandSession()` 在 **QApplication 构造之前**把 Wayland 会话切到 xcb(判据与 xcap 的 `wayland_detect` 同源);`QT_QPA_PLATFORM` 已显式设置或 `--native-wayland` 时不覆盖。**截图不受影响**(xcap 按环境变量选路,与 QPA 插件无关;实测三屏 3072x1920 / 2880x1620 / 1620x2880 全部正确)。热键随之走 X11 腿(XGrabKey 5 键全注册),portal 腿保留给显式原生场景 | |
+| **K14** | **KWin 把普通顶层窗口夹回屏内 → 便签半隐藏不成立** | 296x236 窗口请求 `x=-280`:实测被**异步**改写成 `x=64`(请求后先能读到 -280,下一帧弹回),上表 6 个负值请求全部落到 64。`Qt::X11BypassWindowManagerHint`(override-redirect)**稳定保留 -280** | **已解决(2026-11-17)**:`NoteWindow::applyWmBypassForCollapse()` —— `collapse()` 推出去之前加 bypass、`expand()` 立刻摘掉。实测 xcb 下 `setWindowFlags` **不重建**窗口(winId 不变),编辑状态/焦点不丢;Bypass 窗口仍可正常获焦与输入。验收:`geo: QRect(-280,2141 296x236) 屏内可见宽: 16`(= kNoteSliver 8 + kNoteShadowMargin 8) | |
+| **K15** | **验收流"假绿/假红"五处坐标域缺陷**(与 Wayland 无关,改动前就存在) | 共同特征:主屏原点 (0,0) 恒等掩盖了"逻辑/物理/本屏相对"三种口径混用,主屏在 `(0,1620)` 的机器上才暴露。典型:`930x630` vs `930x630` 却红(差在原点 y=-1440);注入点算成 y=-190 落窗口外;`round(px/dpr)-origin` 以逻辑像素减物理原点(y 应为 193 得 -347);逻辑矩形去采 dpr1.5 的物理抓图 | **已解决(2026-11-17)**:统一"先减物理原点再除 dpr"的换算次序;失败文案补打**原点**(旧文案只打宽高,把排查引向"尺寸算错")。另三处:`capture_toolbar` 的预览浮窗改用 `screenAt(浮窗中心)` 而非 primaryScreen;Qt 同进程剪贴板自读为空改为**核心自读复核**(外部 wl-paste 实测正常,产品无缺陷);`note_flow` 的 `dragWindowTo` 每步改用**屏幕绝对轨迹**投递(原写法 `g - w->pos()` 在跨屏大步长时算出负数局部坐标)。**其中一条追出了真产品缺陷**:`NoteWindow::setEdge()` 先 `startSlide()`(140ms 动画)再 `saveGeometry()`,存的是动画第 0 帧,且会覆盖随后 `endDrag` 写对的坐标 —— 已改为"先落库(取 `expandedPosition()`)再起动画"。验收:17 条 flow 全 0 failure,smart-capture 47/6 → **53/0** | |
 
 
 横切:文档同步 —— 修订 `docs/01-architecture.md:23`("Linux/macOS 为非目标" → "Linux = 二类平台,X11 全功能 / Wayland 按能力降级");progress.md 按里程碑记录踩坑。

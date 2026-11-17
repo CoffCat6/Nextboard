@@ -495,3 +495,6 @@ census/
 
 # QML LSP 本机配置(qmlls 自动生成,含本机路径)
 app/.qmlls.ini
+# Linux 构建目录（build.sh 的产物;整体忽略 —— 曾经把 300+ 个构建中间文件逐条列进来，
+# 既盖不住后续新增的目标，也让这个文件难以维护）
+build-linux/

@@ -149,6 +149,17 @@ private:
     /// 故复用页脚标签 —— 便签很小,再叠一层浮层会盖住正文。
     void showTransientHint(const QString& text);
     void setEdge(const QString& edge);
+#if !defined(Q_OS_WIN)
+    /// Linux/KWin:半隐藏要求窗口**大部分在屏幕外**,而窗口管理器会把普通顶层
+    /// 窗口夹回屏内(实测 KWin 把任意 x<0 的请求异步改写成 x=64:请求后能短暂
+    /// 看到目标坐标,下一帧就回弹)。唯一例外是 override-redirect
+    /// (Qt::X11BypassWindowManagerHint)—— 它绕开 WM,位置原样生效。
+    ///
+    /// bypass 会连带失去 WM 提供的部分行为,故只在**确实需要越界**时开启
+    /// (收起态),展开时立刻关掉恢复常规窗口语义。实测 xcb 下 setWindowFlags
+    /// **不重建**窗口(winId 不变),故编辑状态/焦点不丢。
+    void applyWmBypassForCollapse(bool needBeyondEdge);
+#endif
     void setOpacityPercent(int percent);
 
     QString m_id;

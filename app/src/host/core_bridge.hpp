@@ -216,8 +216,12 @@ public:
     /// 为什么把 error 做成出参而不是让宿主去读 nbcore.log:begin 失败意味着
     /// "这个屏根本采不了"(配对不上/选区退化),用户需要当场看到原因
     /// (docs/19 v2:静默降级是这类问题的头号来源)。
+    /// dprHint:配对 hint 的"物理/逻辑"比例。0/负 = 用 screen->devicePixelRatio()
+    /// (Qt 口径);长截图产品路径必须传 overlay->dpr()(底图推导口径)——
+    /// Qt xcb 在 XWayland 混合 DPI 下与实拍底图脱节(实测 2.0 vs 1.5)。
     bool stitchBegin(const QString& session, QScreen* screen, const QRect& regionDevice,
-                     int maxHeight, qint64 maxBytes, int overlapRatio, QString* error);
+                     int maxHeight, qint64 maxBytes, int overlapRatio, QString* error,
+                     qreal dprHint = 0.0);
 
     /// 吸收一帧(尺寸必须与 begin 时约定的选区一致,否则核心报错)。
     /// 返回核心给出的小 JSON(含 matched/shiftPx/totalHeight/reason/gaps/bands/debug);

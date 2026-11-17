@@ -98,6 +98,7 @@ static void fileMessageHandler(QtMsgType type, const QMessageLogContext& ctx, co
 #include "host/single_instance.hpp"
 #include "host/core_bridge.hpp"
 #include "host/memory_probe.hpp"
+#include "host/session_caps.hpp"
 #include "host/tray.hpp"
 #include "note/note_registry.hpp"
 #include "host/hotkeys.hpp"
@@ -277,7 +278,51 @@ void onTerminate() {
 
 } // namespace
 
+#ifndef Q_OS_WIN
+/// Linux 会话后端选择:Wayland 原生会话默认**改用 XWayland(xcb)**。
+///
+/// 为什么必须换(2026-11-17 像素级实测):
+///   Wayland 协议**不允许客户端设置顶层窗口位置** —— xdg-shell 里根本没有
+///   "move to (x, y)" 这条请求。QWidget::move() 在 wayland 插件下只更新 Qt
+///   内部的 pos 缓存,合成器完全无视:实测同一个 500x400 色块,move(1200,300)
+///   前后两次整屏截图,色块 bbox **逐像素完全一致**;同一份程序改
+///   QT_QPA_PLATFORM=xcb 后,bbox 精确右移 298px(与请求 delta 相符)。
+///
+/// 这不是便签独有的问题 —— 贴边吸附、半隐藏、面板摆位、贴图定位**整类**
+/// 依赖客户端定位,在 Wayland 原生下全部失效。而 docs/29 §8 已拍板
+/// "v1 基线 = X11 全功能 + Wayland 能力探测降级",故默认走 XWayland:
+/// 窗口仍由 KWin 合成显示,定位/吸附/热键(XGrabKey)/自动粘贴(XTest)全部可用。
+///
+/// 反直觉但关键:**截图不受影响**。xcap 的 Linux 后端按 `XDG_SESSION_TYPE`/
+/// `WAYLAND_DISPLAY` 环境变量自己选路(capture.rs 的 wayland_detect),与 Qt
+/// 的 QPA 插件无关 —— 强制 xcb 后走的仍是 portal/Wayland 采集,实测三屏
+/// 全部返回正确物理尺寸。
+///
+/// 逃生口:显式设了 QT_QPA_PLATFORM 就完全尊重用户(用原生 wayland 调试
+/// 合成器行为时不该被这个默认值挡住);`--native-wayland` 等价。
+void preferXcbOnWaylandSession(int argc, char* argv[]) {
+    if (!qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) return;   // 用户显式指定,尊重
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--native-wayland") == 0) return;      // 显式要求原生
+    }
+    // 判据与 xcap 的 wayland_detect 同源(会话类型或 wayland display 变量),
+    // 避免"Qt 认为是 wayland、xcap 认为是 x11"这类口径分叉。
+    const QByteArray sessionType = qgetenv("XDG_SESSION_TYPE").toLower();
+    const QByteArray wlDisplay = qgetenv("WAYLAND_DISPLAY").toLower();
+    const bool waylandSession = sessionType == "wayland" || wlDisplay.contains("wayland");
+    if (!waylandSession) return;
+    // XWayland 不可达时不要硬切:没有 DISPLAY 就没有 X server,切过去 Qt 直接起不来。
+    if (qEnvironmentVariableIsEmpty("DISPLAY")) return;
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("xcb"));
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#ifndef Q_OS_WIN
+    // ⚠️ 必须在 QApplication 构造之前:QPA 插件在 QGuiApplication 初始化时选定,
+    //    晚于此刻再 qputenv 无效。理由与实测见 preferXcbOnWaylandSession。
+    preferXcbOnWaylandSession(argc, argv);
+#endif
     // 隐藏自启参数(与第一代 --hidden 语义一致);
     // --software / --hardware:强制 Qt Quick 用软件(CPU 光栅)/ 硬件(D3D11)后端,
     //   用于对比渲染后端的内存与手感(软件是默认,硬件用于 A/B 与显卡充足场景)。
@@ -389,6 +434,12 @@ int main(int argc, char* argv[]) {
     auto* app = new QApplication(argc, argv);
     QApplication::setApplicationName("Nextboard");
     QApplication::setOrganizationName("Nextboard");
+    // KDE Wayland 适配:desktopFileName = portal 的 app_id 依据。Qt 以它向
+    // portal 注册应用(缺了会告警 "Unable to register application with portal
+    // registry"),KWin 的任务栏分组/图标回退也读它。名字必须与安装态的
+    // nextboard.desktop 同名(packaging/nextboard.desktop.in);开发态无 .desktop
+    // 也无害 —— portal 拒绝的是"没有 app_id",不是"app_id 无文件"。
+    QApplication::setDesktopFileName(QStringLiteral("nextboard"));
     // 应用图标:主面板标记(AppMark)的 ico 版,已打进 Qt 资源(不依赖工作目录)。
     // 设为全局窗口图标 → 任务栏 / 窗口左上角 / QMessageBox 都用它;
     // 托盘图标也取这里的值(见 tray.cpp),保证同源。
@@ -408,6 +459,10 @@ int main(int argc, char* argv[]) {
     qInfo() << "Nextboard starting, appDir =" << QCoreApplication::applicationDirPath();
     if (dataDirReady) qInfo() << "data dir =" << nb::appDataDir();
     else qWarning() << "数据目录创建失败(安装目录需可写):" << nb::appDataDir();
+#ifndef Q_OS_WIN
+    // 会话能力清单(docs/29 §8 能力探测降级):一条日志回答"该会话下哪些腿可用"。
+    nb::logSessionCaps();
+#endif
     // 开机自启的命令行形态升级:0.2.0 及更早的应用内开关只写 `"<exe>"`,不带
     // --hidden,于是"设置里开了自启 → 每次开机主面板抢焦点弹出"。已启用但命令行
     // 是旧形态时就地改写(用户不必去设置页关了再开)。安装器自己的 SecAutoStart

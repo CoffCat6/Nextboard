@@ -615,9 +615,14 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
                 }
                 // ---- GUI 线程只做"读纯值":QScreen/QWidget 都不是线程安全的,
                 //      工作线程只能拿这里预先取好的几何/名字/DPR/会话 id ----
+                // ⚠️ DPR 用 overlay->dpr()(从底图实拍尺寸推导),不信 QScreen 的
+                //    devicePixelRatio():Qt xcb 在 XWayland 混合 DPI 下与实际底图
+                //    脱节(实测 2.0 vs 1.5),直接喂给核心的配对 hint 会配对失败
+                //    (2026-11-14 实测,长截图一帧都采不到)。
                 const QRect screenGeo = stitchScreen ? stitchScreen->geometry() : QRect();
                 const QString screenName = stitchScreen ? stitchScreen->name() : QString();
-                const qreal screenDpr = stitchScreen ? stitchScreen->devicePixelRatio() : 1.0;
+                const qreal screenDpr = stitchOverlay ? stitchOverlay->dpr()
+                    : (stitchScreen ? stitchScreen->devicePixelRatio() : 1.0);
                 const QString session = g_stitchSession;
                 const QPointer<OverlayWidget> overlayGuard(stitchOverlay);
                 const bool hasRegionCapture = CoreBridge::instance().hasRegionCapture();
@@ -2398,7 +2403,7 @@ bool OverlayWidget::toggleStitchCapture() {
         const QString session = newStitchSession();
         QString err;
         if (!core.stitchBegin(session, m_screen, m_stitchRegionDevice, maxHeight, maxBytes,
-                              overlapRatio, &err)) {
+                              overlapRatio, &err, dpr())) {
             m_stitchNotice = QStringLiteral("无法开始长截图:%1").arg(err);
             update();
             qWarning() << "长截图:begin 失败," << err;

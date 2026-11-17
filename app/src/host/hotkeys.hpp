@@ -7,8 +7,15 @@
 #include <QStringList>
 
 #include <QMap>
-
 #include <memory>
+
+#ifndef Q_OS_WIN
+#include <QEvent>
+#include <QList>
+#include <QPair>
+#endif
+
+namespace nb { class HotkeyPortal; }
 
 namespace nb {
 
@@ -59,8 +66,31 @@ private:
     // key = 注册 id,value = action。id 由**进程级**计数器分配(hotkeys.cpp),
     // 不与实例生命周期绑定 —— 否则验收流的临时实例会注销掉主实例的热键。
     QMap<int, Action> m_registered;
+protected:
+#ifndef Q_OS_WIN
+    /// 监听面板的 QEvent::Show:portal 绑定延迟到首个窗口映射(Wayland app_id
+    /// 需要 xdg_toplevel,--hidden 启动无 surface 时 portal 拒绝)。
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    /// 延迟绑定的 pending 组合键(eventFilter 命中 Show 时消费)。
+    QList<QPair<QString, int>> m_portalPending;
+#endif
+
+private:
     /// 本轮 applyFromSettings 的失败项("组合键(原因)"),轮末汇总提示后清空。
     QStringList m_failures;
+#ifndef Q_OS_WIN
+    /// Wayland 原生会话的 GlobalShortcuts portal 腿(KDE 适配)。
+    /// 仅 qpa=wayland 时创建;qpa=xcb(X11/XWayland)保持 nullptr 走 XGrabKey。
+    /// 二腿互斥防双触发:portal bound() 成功后 X11 抓键整批解除。
+    /// (类型 = nb 命名空间级 HotkeyPortal,文件顶部已前置声明。)
+    HotkeyPortal* m_portal = nullptr;
+    bool m_portalActive = false;
+    /// portal 绑定延迟到面板首次上屏(KWin 侧 app_id 来自首个映射的
+    /// xdg_toplevel;--hidden 启动无 surface 时 portal 报 "An app id is
+    /// required")。true = 延迟绑定已挂上(防重复安装)。
+    bool m_portalDeferred = false;
+    void bindPortalWhenPanelShown(const QList<QPair<QString, int>>& combos);
+#endif
 };
 
 } // namespace nb
