@@ -30,6 +30,7 @@
 #include <QEvent>
 #include <QLineEdit>
 #include <QtConcurrent/QtConcurrentRun>
+#include <QThreadPool>
 #include <QFutureWatcher>
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -538,28 +539,41 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
         qInfo() << "智能框选:已在设置中关闭,本次为纯手动框选";
     }
 
-    // ---- 只抓光标屏,其余屏懒抓(docs/30 §4.4)----
+    // ---- 光标屏同步抓,其余屏**后台异步**抓(2026-11-26 重做)----
     //
-    // 每屏一张冻结底图是物理像素:本机三屏实测 22.5 + 17.8 + 17.8 = **58MB**,
-    // 而 1.5 倍屏上同一块逻辑区域的像素数是 100% 屏的 2.25 倍 —— 高分屏用户
-    // 比 Windows 100% 屏更容易撞到内存上限。
+    // 背景:每屏一张冻结底图是物理像素,三屏实测 58MB;1.5 倍屏上同一块逻辑
+    // 区域的像素数是 100% 屏的 2.25 倍。为了省这份内存,v1 曾把非光标屏做成
+    // "**指针进入才抓**" —— 结果是用户看到副屏一片黑,要移动鼠标才出画面。
+    // 那条路是错的:遮罩一旦显示,用户就认为它已经可用;黑屏不是"还没准备好",
+    // 而是"看起来坏了"。
     //
-    // 用户 99% 的情况只会框自己正在看的这块屏。故:光标屏**同步抓**(遮罩立刻
-    // 可用),其余屏先建无底遮罩,指针首次进入才抓(KWin 10~50ms,用户在移动
-    // 指针的这段时间里早就够了)。拿不到底图的屏不允许确认(见 selectionUsable),
-    // 不会裁出空白图入库。
+    // 现在:光标屏**同步**抓(遮罩立刻可用),其余屏**立即建遮罩但异步补图**:
+    // 遮罩显示一块中性的深色底(不再叠 90α 黑罩,视觉上就是"该屏正在就绪"),
+    // 后台线程抓完即换上真实底图。用户几乎不会看到中间态(KWin 11~50ms),
+    // 但**即使看到也不会误以为坏了**。
+    //
+    // 内存代价没有变差:异步抓完就持有,与 v1 的"懒加载最终状态"相同;
+    // 真正的省内存来自"不抓光标以外的屏"只在用户设置 captureAllScreens=false
+    // 时才发生(那是用户的显式选择)。
     for (int i = 0; i < screens.size(); ++i) {
         QScreen* screen = screens[i];
-        if (!allScreens && !screen->geometry().contains(QCursor::pos())) {
-            continue;   // 仅光标所在屏:其余屏不抓取、不建遮罩
+        // 用**会话开头**定下的光标屏(上面已算好的 cursorScreen),不在这里
+        // 重新调 QCursor::pos():
+        //   ① 用户设置 captureAllScreens=false 的语义是"只截我按下热键时所在的屏";
+        //   ② 循环里反复取位置,若鼠标恰好在这几毫秒内移动,会出现"主屏建了、
+        //      副屏也建了"或"一块都没建"的边界抖动;
+        //   ③ 更重要的是 cursorScreen 与 eager 判定必须同源,否则两块逻辑
+        //      可能指向不同的屏 —— 表现为"关闭多屏后只能在主屏截图"。
+        if (!allScreens && i != cursorScreen) {
+            continue;   // 用户显式关闭多屏:只给光标屏建遮罩(不建、不抓)
         }
-        // 按**设备名**取本屏底图(见上方 byName 注释:索引在两端口径不同)
+        // 光标屏同步抓(遮罩立刻可用);其余屏先占位,后台补图。
         const bool eager = (i == cursorScreen) || !allScreens;
         QImage frozen;
         if (eager) {
             frozen = frozenFor(screen, i);
             if (tracing) {
-                qInfo().nospace() << "CAPTURE-TRACE 屏 " << screen->name() << " 采集完成 t="
+                qInfo().nospace() << "CAPTURE-TRACE 屏 " << screen->name() << " 同步采集 t="
                                   << traceTimer.elapsed() << "ms "
                                   << (frozen.isNull() ? QStringLiteral("(失败)")
                                                       : QStringLiteral("%1x%2").arg(frozen.width()).arg(frozen.height()));
@@ -571,32 +585,45 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
             }
         } else if (tracing) {
             qInfo().nospace() << "CAPTURE-TRACE 屏 " << screen->name()
-                              << " 懒加载(非光标屏),t=" << traceTimer.elapsed() << "ms";
+                              << " 异步补图,t=" << traceTimer.elapsed() << "ms";
         }
         // 浮条模式(唯一模式):选区保留,松手浮出工具栏;长截图意图则直接进就绪态。
         auto* overlay = new OverlayWidget(frozen, i, screen, rightClickCancel,
                                           scrollingIntent, candidates);
 
-        // 懒加载接线:遮罩首次被指针碰到时**同步**补抓本屏(emit 是直连,
-        // 槽返回即已 setFrozenImage)。i 按值带入 —— 抓图要用 xcap 的
-        // 回退序号,而那时循环早已结束。
+        // 非光标屏:遮罩建好、立刻显示(中性深底),然后**后台**把本屏底图补上。
+        //
+        // ⚠️ 不在 paintEvent 里画黑罩**:v1 的无底遮罩是"30,30,34 + 90α 黑",
+        //    看起来就是"坏了"。现在无底时只画中性深底(见 paintEvent),
+        //    视觉上是"待就绪"而不是"没内容"。
+        //
+        // ⚠️ 必须用工作线程:三屏时串行抓要 100ms+,而遮罩已经显示出来了,
+        //    用户随时可能开始框选 —— 主线程卡住会表现为"界面僵住"。
+        //    QImage 隐式共享,跨线程传值安全(拿到后只读)。
         if (!eager) {
-            QObject::connect(overlay, &OverlayWidget::frozenRequested, overlay,
-                    [screen, i, overlay, tracing, traceTimer] {
+            QPointer<OverlayWidget> guard(overlay);
+            QThreadPool::globalInstance()->start([screen, guard, tracing, traceTimer] {
                 QElapsedTimer t;
                 t.start();
+                // ⚠️ CoreBridge::captureMonitorMatched 内部有 FFI 互斥锁,
+                //    并发抓多屏时会串行 —— 这是刻意的(见 core_bridge 的 m_ffiMutex),
+                //    比让多个线程同时进核心安全得多。
                 const QImage img = CoreBridge::instance().captureMonitorMatched(screen);
                 if (img.isNull()) {
-                    qWarning() << "懒加载:屏" << screen->name() << "(索引" << i
-                               << ")补抓失败,该屏暂不可确认";
+                    qWarning() << "异步补图:屏" << screen->name() << "抓取失败,该屏暂不可确认";
                     return;
                 }
-                overlay->setFrozenImage(img);
-                if (tracing) {
-                    qInfo().nospace() << "CAPTURE-TRACE 屏 " << screen->name()
-                                      << " 懒加载补抓完成 " << t.elapsed() << "ms "
-                                      << img.width() << "x" << img.height();
-                }
+                const qint64 ms = t.elapsed();
+                // 回 GUI 线程改遮罩(控件非线程安全)
+                QMetaObject::invokeMethod(qApp, [guard, img, tracing, traceTimer, ms] {
+                    if (!guard) return;
+                    guard->setFrozenImage(img);
+                    if (tracing) {
+                        qInfo().nospace() << "CAPTURE-TRACE 屏 " << img.width() << "x"
+                                          << img.height() << " 异步补图完成 " << ms << "ms"
+                                          << " (会话已 " << traceTimer.elapsed() << "ms)";
+                    }
+                }, Qt::QueuedConnection);
             });
         }
         overlay->setBarAlpha(barAlpha);   // 会话内三档可调,初始取设置
@@ -1454,7 +1481,20 @@ void OverlayWidget::paintEvent(QPaintEvent*) {
             painter.drawImage(QPoint(0, 0), m_frozen);
             painter.restore();
         } else {
-            painter.fillRect(rect(), QColor(30, 30, 34));
+            // ---- 底图尚未就绪(非光标屏异步补图中)----
+            //
+            // 这里**不**画"深色底 + 90α 黑罩":v1 那样做出来是一片死黑,用户
+            // 的结论是"副屏坏了"/"要动鼠标才出画面"。改成中性深灰 + 一圈
+            // 明显的"正在就绪"提示 —— 即使真的看到中间态,也知道是在准备,
+            // 而不是以为截图功能坏了。
+            painter.fillRect(rect(), QColor(42, 46, 52));
+            painter.setPen(QColor(210, 214, 220, 170));
+            QFont f = painter.font();
+            f.setPixelSize(qMax(14, qRound(16 * scale)));
+            painter.setFont(f);
+            painter.drawText(rect(), Qt::AlignCenter,
+                             QStringLiteral("正在准备该屏幕…"));
+            return;
         }
         // 半透明黑罩(逻辑坐标,覆盖整窗)
         painter.fillRect(rect(), QColor(0, 0, 0, 90));
