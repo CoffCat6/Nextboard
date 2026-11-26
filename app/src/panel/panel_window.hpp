@@ -64,6 +64,18 @@ public:
     /// 会把面板顶到屏幕边缘;居中更符合"从托盘打开一个窗口"的预期。
     void showCentered();
 
+    /// 截图前的专用收起:比 @ref hide() 多做一步"先变透明"。
+    ///
+    /// **为什么不是 150ms 定时器**:旧实现在每个截图入口都写
+    /// @code QTimer::singleShot(150, ...) @endcode 等"窗口真正消失"。2026-11-24
+    /// 实测(KDE/KWin,xcb 会话,30 次采样):@ref hide() 返回后**立即**用
+    /// KWin ScreenShot2 抓屏,窗口 30/30 次都不在画面里 —— 那 150ms 是纯等待,
+    /// 在热键这条"必须立刻有反应"的路径上占了端到端延迟的 7%。
+    ///
+    /// 保留透明这一步是给**其它**合成器/慢 unmap 的保险:即使某一帧仍在合成,
+    /// 拍到的也是全透明窗口(=看不见)。@ref showEvent 里统一恢复不透明度。
+    void hideForCapture();
+
     /// 开机自启(`--hidden`)的**静默启动**:只创建原生窗口,不显示。
     ///
     /// 不能写成 `showAtCursor(); hide();` —— 两者之间已有一帧上屏,开机瞬间会闪一下
@@ -252,6 +264,8 @@ private:
     CoreBridge& m_core;
     QQuickWidget* m_quick = nullptr;
     QTimer* m_blurTimer = nullptr;
+    /// 隐藏后延迟归还空闲堆(docs/30 §4.5)的防抖计时器。
+    QTimer* m_trimTimer = nullptr;
     /// 窗口是否曾获得过焦点(获得之前不启用失焦隐藏,防"启动即退出")。
     bool m_everFocused = false;
     /// 是否固定(失焦不隐藏 + 置顶)。

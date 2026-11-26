@@ -272,11 +272,10 @@ void QuickCommands::registerActions() {
     m_actions.insert(QStringLiteral("capture.region"),
                      {QStringLiteral("智能截屏"), QStringLiteral("capture"), true,
                       [this] {
-                          // 与热键 Ctrl+Shift+A 同源:收面板 → 等窗口真消失 → 框选
-                          m_panel.hide();
-                          QTimer::singleShot(150, qApp, [] {
-                              startCaptureSession(nb::CaptureIntent::Region);
-                          });
+                          // 与热键 Ctrl+Shift+A 同源:收面板 → 立即框选
+                          // (docs/30 §4.3:150ms 等待已删,见 hidePanelThenCapture)
+                          m_panel.hideForCapture();
+                          startCaptureSession(nb::CaptureIntent::Region);
                           return true;
                       }});
     m_actions.insert(QStringLiteral("pin.latest"),

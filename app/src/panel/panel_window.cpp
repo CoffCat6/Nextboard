@@ -2,6 +2,7 @@
 
 #include "host/window_effects.hpp"
 #include "host/memory_probe.hpp"
+#include "host/alloc_tuning.hpp"
 #ifndef Q_OS_WIN
 #include "host/session_caps.hpp"
 #endif
@@ -227,6 +228,16 @@ void PanelWindow::savePanelSize() {
     if (!resp.value("ok").toBool()) {
         qWarning() << "panel: 保存面板尺寸失败" << resp.value("error").toObject();
     }
+}
+
+
+void PanelWindow::hideForCapture() {
+    // 先透明再隐藏:见头文件注释(实测 KWin 下 hide() 后立即抓屏 30/30 干净,
+    // 但其它合成器/慢 unmap 仍可能留下最后一帧,透明是零成本的保险)。
+    // ⚠️ 不透明度必须在下一次 show 前恢复 —— showEvent 里统一处理,不在这里
+    //    配对恢复(否则"隐藏后用户再也不呼出面板"会留下一个永久透明的窗口)。
+    setWindowOpacity(0.0);
+    hide();
 }
 
 void PanelWindow::prepareHiddenStart() {
@@ -635,6 +646,11 @@ QQuickItem* PanelWindow::topItemAt(QQuickItem* node, const QPointF& scenePos) co
 
 void PanelWindow::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
+    // 恢复不透明度:截图链路(hideForCapture)会先置 0 再隐藏,这里必须配对
+    // 恢复 —— 漏了的症状是"截一次图之后主面板变成隐形的,呼出看不见"。
+    // 放在 showEvent 而不是各 show*() 入口,是因为入口有五条(热键/托盘/
+    // 单实例/翻译/设置),任一条漏写都会留下不可见窗口。
+    if (qFuzzyCompare(windowOpacity(), 0.0)) setWindowOpacity(1.0);
     logMemory("panel-show");
     // 无边框窗口在 Windows 11 上取系统圆角(Win10 上无副作用,退化为直角)
     applyRoundedCorners(this);
@@ -732,6 +748,20 @@ bool PanelWindow::event(QEvent* e) {
         // 面板收起 → 通知 QML 收掉瞬时 UI(右键菜单/屏障),避免下次呼出时残留
         emit panelHidden();
         logMemory("panel-hide");
+        // 隐藏后延迟 1s 归还空闲堆(docs/30 §4.5)。
+        // ⚠️ 用延迟而不是立即 trim:面板收起常伴随"立刻又呼出"(Esc→热键),
+        //    立即 trim 会让下一次构建列表时重新向 OS 要页 —— 既慢又白忙。
+        //    1s 足够越过这类连按,又能在用户真正走开后把内存还掉。
+        //    复用同一个成员定时器:连续显隐只留最后一次。
+        if (!m_trimTimer) {
+            m_trimTimer = new QTimer(this);
+            m_trimTimer->setSingleShot(true);
+            QObject::connect(m_trimTimer, &QTimer::timeout, this, [] {
+                const bool trimmed = nb::trimHeap();
+                qInfo().nospace() << "mem: 空闲堆已归还" << (trimmed ? "(有收缩)" : "(无变化)");
+            });
+        }
+        m_trimTimer->start(1000);
     }
     return QWidget::event(e);
 }

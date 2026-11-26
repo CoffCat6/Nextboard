@@ -468,12 +468,12 @@ void CoreFacade::processCapture(const QString& id, const QString& mode) {
 }
 
 void CoreFacade::captureOcr() {
-    // 调用方(翻译窗口)已先收起自身;这里再等窗口真正消失,避免被拍进画面。
-    QTimer::singleShot(150, [] {
-        startCaptureSession(CaptureIntent::Region, [](const QString& entryId) {
-            if (!entryId.isEmpty())
-                CoreFacade::instance().processCapture(entryId, QStringLiteral("ocr"));
-        });
+    // 调用方(翻译窗口)已先收起自身。docs/30 §4.3:150ms 等待已删 ——
+    // 采集端(KWin)在 hide() 之后立即抓屏实测干净,而这一路本来就是
+    // "面板已在收起过程中"的时序,再等只会拖慢用户看到的遮罩。
+    startCaptureSession(CaptureIntent::Region, [](const QString& entryId) {
+        if (!entryId.isEmpty())
+            CoreFacade::instance().processCapture(entryId, QStringLiteral("ocr"));
     });
 }
 

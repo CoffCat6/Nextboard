@@ -31,6 +31,8 @@
 #include <X11/keysym.h>
 
 #include <sys/select.h>
+#include <unistd.h>   // read/write(self-pipe 唤醒)
+#include <fcntl.h>    // pipe2 / O_NONBLOCK / O_CLOEXEC
 
 #include <QHash>
 #include <QMutex>
@@ -214,7 +216,44 @@ void ungrabWithLocks(Display* d, unsigned kc, unsigned mods) {
     XSync(d, False);
 }
 
+// ---- 热键线程唤醒管道(K8 后续,docs/30 §4.8)----
+//
+// 原来的命令投递靠 100ms 的 select 超时兜底:每次 registerAction 都要等
+// 下一拍心跳,5 个热键就是**串行 500ms 启动延迟**(实测日志时间戳
+// 47.105 / 47.205 / 47.306 / 47.406 / 47.507,正好每次 +100ms)。
+//
+// 现在:入队时向 self-pipe 写 1 字节,select 同时监听 X fd 与管道读端 ——
+// 命令到达即唤醒,注册回到亚毫秒级;心跳保留 1s 兜底(防极端情况下
+// 写管道失败导致命令永远滞留在队列里)。
+int g_x11WakeRead = -1;
+int g_x11WakeWrite = -1;
+
+/// 唤醒热键线程处理命令队列。失败(管道未就绪/已关)时静默 —— 命令仍会
+/// 被 1s 心跳捞起,只是慢一点,不影响正确性。
+void x11WakeThread() {
+    if (g_x11WakeWrite < 0) return;
+    const char byte = 1;
+    // 管道满(EAGAIN)说明对方还没读走上一拍,那已经算"有信号"了,无需再写。
+    (void)!::write(g_x11WakeWrite, &byte, 1);
+}
+
+/// 排空唤醒管道里积压的字节(每次循环开头调一次)。
+void x11DrainWakePipe() {
+    if (g_x11WakeRead < 0) return;
+    char buf[64];
+    while (::read(g_x11WakeRead, buf, sizeof(buf)) > 0) {}
+}
+
 void x11_hotkey_thread() {
+    // 唤醒管道:PIPE_NONBLOCK 让写入端永不阻塞(热键线程可能刚好没在读);
+    // CLOEXEC 避免泄漏给 OCR 等子进程。
+    {
+        int fds[2] = {-1, -1};
+        if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+            g_x11WakeRead = fds[0];
+            g_x11WakeWrite = fds[1];
+        }
+    }
     Display* d = XOpenDisplay(nullptr);
     if (d) {
         // 必须在第一次抓键之前装好:默认 handler 的 exit() 就是本次修复的靶心。
@@ -233,6 +272,8 @@ void x11_hotkey_thread() {
         return;
     }
     while (true) {
+        // 0) 排空唤醒字节:本轮处理的就是它带来的命令,先清信号再干活
+        x11DrainWakePipe();
         // 1) 命令(Grab / UngrabAll)
         {
             QMutexLocker l(&g_x11Mutex);
@@ -284,12 +325,22 @@ void x11_hotkey_thread() {
                     Qt::QueuedConnection);
             }
         }
-        // 3) 心跳等待:X 事件 / 命令唤醒管道(命令由 100ms 轮询兜底处理)
+        // 3) 等待:X 事件 / 唤醒管道 / 1s 心跳
+        //
+        // 心跳从 100ms 放宽到 1s:命令现在由唤醒管道即时投递(见 x11WakeThread),
+        // 心跳只是"万一写管道失败"的兜底。放宽后这个线程基本不再空转,
+        // 省掉每秒 10 次的 select 唤醒(GUI 线程本来就有自己的事件循环)。
         fd_set rf;
         FD_ZERO(&rf);
-        FD_SET(ConnectionNumber(d), &rf);
-        timeval tv{0, 100 * 1000};
-        ::select(ConnectionNumber(d) + 1, &rf, nullptr, nullptr, &tv);
+        const int xfd = ConnectionNumber(d);
+        FD_SET(xfd, &rf);
+        int maxfd = xfd;
+        if (g_x11WakeRead >= 0) {
+            FD_SET(g_x11WakeRead, &rf);
+            if (g_x11WakeRead > maxfd) maxfd = g_x11WakeRead;
+        }
+        timeval tv{1, 0};
+        ::select(maxfd + 1, &rf, nullptr, nullptr, &tv);
     }
 }
 
@@ -306,15 +357,27 @@ void x11EnsureThread() {
 
 /// 截图防抖窗口:上一次热键触发后这么久内不再起新会话。
 ///
-/// 为什么需要(2026-11-03,外部审查 #27):原实现只有 150ms 的延迟定时器,
-/// 没有"已经在路上"的概念 —— 连按两次热键会排两个定时器,两次都执行
-/// panel.hide() 和 startCaptureSession();第二个会话虽被 pruneOverlays() 拦住,
-/// 但第一次的 hide() 已经无条件生效,且用户看到的是"按了没反应"。
-/// 250ms 略大于 150ms 的延迟,覆盖"定时器还没到就又按一次"这段真实窗口。
-constexpr int kCaptureDebounceMs = 250;
+/// 历史(2026-11-03,外部审查 #27):原实现只有 150ms 的延迟定时器,没有
+/// "已经在路上"的概念 —— 连按两次热键会排两个定时器,两次都执行 panel.hide()
+/// 和 startCaptureSession();第二个会话虽被 pruneOverlays() 拦住,但第一次的
+/// hide() 已经无条件生效,用户看到的是"按了没反应"。
+///
+/// 2026-11-24:150ms 定时器已删(docs/30 §4.3)。该值原本"略大于 150ms 的延迟"
+/// 才成立,现在采集是立即发起的,故收紧到 120ms —— 仍足够拦住同一次按键的
+/// 重复投递(X11 的 KeyPress 可能因自动重复连发),又不至于让"Esc 取消后立刻
+/// 重按"被吞掉。
+constexpr int kCaptureDebounceMs = 120;
 qint64 g_lastCaptureRequestMs = 0;
 
-/// 截图前收起主面板并等窗口真正消失,否则面板会被拍进画面。
+/// 收起主面板并**立即**开始截图。
+///
+/// 为什么不再等 150ms(docs/30 §4.3):旧实现用 @c singleShot(150) 等窗口
+/// 真正消失,担心面板被拍进画面。2026-11-24 在 KDE/KWin(xcb)实测 30 次:
+/// @c hide() 返回后立即抓屏,**30/30 次画面里都没有面板**。而 @ref
+/// PanelWindow::hideForCapture 还会先把不透明度打到 0 作为其它合成器的保险,
+/// 所以这 150ms 纯属固定成本 —— 在 KWin 采集只要 10~48ms 之后,它反而成了
+/// 端到端延迟里最大的一项。
+///
 /// onCaptured:入库后接续的动作(截图翻译/取字);为空则只入库 + 写剪贴板。
 void hidePanelThenCapture(PanelWindow& panel, CaptureIntent intent,
                           CaptureDone onCaptured = {}) {
@@ -326,12 +389,11 @@ void hidePanelThenCapture(PanelWindow& panel, CaptureIntent intent,
         return;
     }
     g_lastCaptureRequestMs = now;
-    panel.hide();
-    // 带 context(qApp):应用销毁后队列里的这次触发会一并作废,不会在
-    // 一个已析构的世界里 startCaptureSession。
-    QTimer::singleShot(150, qApp, [intent, onCaptured] {
-        startCaptureSession(intent, onCaptured);
-    });
+    panel.hideForCapture();
+    // 同步开始:采集本身已经足够快(KWin 整屏 10~48ms),再排一个 0 定时器
+    // 只会让"热键→遮罩"多绕一圈事件循环。会话进行中的重入由 startCaptureSession
+    // 的 pruneOverlays() 拦住(既有契约),不依赖这里做延迟去重。
+    startCaptureSession(intent, onCaptured);
 }
 
 } // namespace
@@ -418,9 +480,11 @@ Hotkeys::Hotkeys(PanelWindow& panel, CoreBridge& core, QObject* parent)
                 CoreFacade::instance().openTranslate();
                 break;
             case Action::CaptureDelayed:
-                // 延时截图(F16):等 N 秒再框选(等待秒数取设置,与托盘入口同一取值口径)
-                m_panel.hide();
-                QTimer::singleShot(150, qApp, [] {
+                // 延时截图(F16):等 N 秒再框选(等待秒数取设置,与托盘入口同一取值口径)。
+                // 这里仍留 80ms:倒计时浮层会立刻上屏,必须等面板真的走完
+                // hide 的绘制队列,否则会出现"倒计时数字和面板同框"的一帧。
+                m_panel.hideForCapture();
+                QTimer::singleShot(80, qApp, [] {
                     startDelayedCapture(captureDelaySeconds(), CaptureIntent::Region);
                 });
                 break;
@@ -452,6 +516,7 @@ Hotkeys::~Hotkeys() {
         {
             QMutexLocker l(&g_x11Mutex);
             g_x11Cmds.enqueue(cmd);
+            x11WakeThread();   // 立即唤醒,不再等心跳(见 x11WakeThread 注释)
             QDeadlineTimer dl(2000);
             while (!cmd->done && !dl.hasExpired()) g_x11Cond.wait(&g_x11Mutex, dl);
             if (g_x11Owner == this) g_x11Owner = nullptr;
@@ -480,6 +545,7 @@ void Hotkeys::applyFromSettings() {
             auto cmd = QSharedPointer<X11HotkeyCmd>::create();
             cmd->kind = X11HotkeyCmd::UngrabAll;
             g_x11Cmds.enqueue(cmd);
+            x11WakeThread();
             QDeadlineTimer dl(2000);
             while (!cmd->done && !dl.hasExpired()) g_x11Cond.wait(&g_x11Mutex, dl);
         }
@@ -516,6 +582,7 @@ void Hotkeys::applyFromSettings() {
                 {
                     QMutexLocker l(&g_x11Mutex);
                     g_x11Cmds.enqueue(cmd);
+                    x11WakeThread();
                     QDeadlineTimer dl(2000);
                     while (!cmd->done && !dl.hasExpired()) g_x11Cond.wait(&g_x11Mutex, dl);
                 }
@@ -601,6 +668,7 @@ void Hotkeys::registerAction(Action action, const QString& combo) {
         QMutexLocker l(&g_x11Mutex);
         g_x11Owner = this;   // 活实例登记(事件回调目标)
         g_x11Cmds.enqueue(cmd);
+        x11WakeThread();
         QDeadlineTimer dl(2000);
         while (!cmd->done && !dl.hasExpired()) g_x11Cond.wait(&g_x11Mutex, dl);
     }
