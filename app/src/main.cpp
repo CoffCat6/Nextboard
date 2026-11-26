@@ -332,6 +332,7 @@ int main(int argc, char* argv[]) {
     bool softwareBackend = false;
     bool hardwareBackend = false;
     bool ownDataDir = false;   // 显式 --data-dir:验收/调试,不参与单实例门禁
+    bool acceptancePage = false;   // --acceptance-page:验收用外部页面进程(见下)
     QString updateUrlOverride; // --update-url:验收注入的更新检查地址(必须早于 QML 装配)
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
@@ -343,6 +344,23 @@ int main(int argc, char* argv[]) {
         else if (arg == QLatin1String("--data-dir") && i + 1 < argc) {
             nb::setAppDataDirOverride(QString::fromLocal8Bit(argv[++i]));
             ownDataDir = true;
+        }
+        // 验收用外部页面进程(由 --stitch-live-flow 拉起)。
+        // ⚠️ 必须在这里解析:下面 QApplication 构造完就要早退,晚了就来不及 ——
+        //    实测把置位放在后面的 flow 标志循环里,窗口永远不出现且毫无日志。
+        //
+        // ⚠️ **必须同时切独立数据目录**:否则会落到真实 data/,撞上单实例门禁被
+        //    静默挡掉并立即退出(实测:进程 0.6s 内无声退出、窗口从未出现、
+        //    子进程 pid=0;表象像"子进程启动失败",真因是门禁早退)。
+        //    与其它验收流同一待遇 —— 它同样不碰用户数据。
+        else if (arg == QLatin1String("--acceptance-page")) {
+            acceptancePage = true;
+            if (!ownDataDir) {
+                const QString dir = QDir(QCoreApplication::applicationDirPath())
+                                        .filePath(QStringLiteral("acceptance-data"));
+                nb::setAppDataDirOverride(dir);
+                ownDataDir = true;
+            }
         }
     }
 
@@ -433,6 +451,12 @@ int main(int argc, char* argv[]) {
     // 进程退出由操作系统统一回收(这是 Qt 桌面应用的常规做法,不是"泄漏")。
     auto* app = new QApplication(argc, argv);
     QApplication::setApplicationName("Nextboard");
+    // 验收用外部页面进程:只需要一个能画色带的 QWidget,不初始化核心/面板/QML。
+    // ⚠️ 必须在这里就返回 —— 再往下走会写数据目录、抢单实例门禁、起托盘。
+    if (acceptancePage) {
+        nb::runAcceptancePage(argc, argv);
+        return 0;
+    }
     QApplication::setOrganizationName("Nextboard");
     // KDE Wayland 适配:desktopFileName = portal 的 app_id 依据。Qt 以它向
     // portal 注册应用(缺了会告警 "Unable to register application with portal

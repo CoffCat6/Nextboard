@@ -182,19 +182,38 @@ StitchHud::StitchHud(QScreen* screen, const QRect& regionDevice, qreal dpr, QObj
     auto* panel = new StitchPanelWindow(this);
     m_panel = panel;
 
-    // 面板位置:用与遮罩同一套纯几何(它那边的候选表已经保证"与选区零相交"优先)
+    // ---- 面板位置(2026-11-26 修:坐标系混用)----
+    //
+    // `stitchPanelCandidates` 以**传入的选区矩形为基准**做相对布局(它内部用
+    // sel.left()/right() 算 x),而边界用的是 `widgetSize`。两者必须在**同一坐标
+    // 系**:要么都全局,要么都屏内局部。
+    //
+    // 原实现传的是 m_regionLogical(**全局**)+ 屏尺寸(**局部域**),再把结果
+    // translated(geo.topLeft()) 一次 —— 等于把屏原点加了两遍。屏原点非 (0,0)
+    // 时(本机 eDP-1 是 y=1620)面板直接偏到选区上,盖住了采样点:
+    //   实测 HUD 落在屏内局部 (207,207),而正确位置是 (4,447)。
+    // 主屏原点 (0,0) 时两遍加法恰好等价,所以这个问题一直没被发现。
+    //
+    // 修法:**统一在屏内局部域**计算(与遮罩那边调用同一函数的约定一致),
+    // 得到结果后再转全局。
     const QSize panelSize(panel->width(), panel->height());
+    const QRect regionLocal = m_regionLogical.translated(-geo.topLeft());
     const QList<QRect> candidates = overlay::stitchPanelCandidates(
-        m_regionLogical, m_screen->geometry().size(), panelSize, 8);
+        regionLocal, geo.size(), panelSize, 8);
     if (!candidates.isEmpty()) {
-        // 候选是"屏内局部逻辑坐标",转成全局
+        // 候选是**屏内局部**逻辑坐标,这里转成全局(唯一的一次转换)
         m_panelRectGlobal = candidates.first().translated(geo.topLeft());
         m_panelOutside = true;
     } else {
         // 无处可放:浮在选区右下角。此时依赖 WDA_EXCLUDEFROMCAPTURE / 分层窗口。
-        m_panelRectGlobal = QRect(m_regionLogical.right() - panelSize.width() + 1,
-                                  m_regionLogical.bottom() + 8, panelSize.width(),
-                                  panelSize.height());
+        // ⚠️ 在**局部域**算完再转全局(与上面同一口径,别再混用)。
+        const QRect fallbackLocal(
+            qBound(4, regionLocal.right() - panelSize.width() + 1,
+                   qMax(4, geo.width() - panelSize.width() - 4)),
+            qBound(4, regionLocal.bottom() + 8,
+                   qMax(4, geo.height() - panelSize.height() - 4)),
+            panelSize.width(), panelSize.height());
+        m_panelRectGlobal = fallbackLocal.translated(geo.topLeft());
         m_panelOutside = false;
         qWarning() << "长截图:面板在屏内找不到选区外的位置,将浮在选区内(依赖排除捕获)";
     }

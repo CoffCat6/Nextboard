@@ -23,6 +23,7 @@
 #include <QImage>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QProcess>
 #include <QScreen>
 #include <QThread>
 #include <QTimer>
@@ -49,6 +50,18 @@ void liveCheck(bool ok, const QString& what) {
 /// 正在交互的应用,实测长图里是宿主 GUI 的内容)。拼接产物高度正常增长即证明
 /// "遮罩隐藏 + 页面可交互 + 帧拼接"整条链路工作,采样点颜色不符只是**环境遮挡**,
 /// 降级为 WARN 不进 failures;而"拼接没有增长"时升级回 FAIL(真回归)。
+/// 当前采集后端是否为 KWin(docs/30 §7)。
+///
+/// 只用于**验收采样**的判定,产品代码不读它:KWin 的 ScreenShot2 会排除请求方
+/// 自己的窗口(实测同进程自抓 0 像素、外部进程抓同一块 406 像素),因此本验收流
+/// "抓自己那个测试页面"的采样注定拿不到内容 —— 那不是缺陷,是与产品意图一致
+/// 的行为(面板/便签/遮罩本就不该入画)。
+static bool isKWinBackend() {
+    static const bool kwin =
+        nb::CoreBridge::instance().captureBackendName() == QLatin1String("kwin");
+    return kwin;
+}
+
 void liveCheckSample(bool ok, bool stitchGrew, const QString& what) {
     if (ok) {
         qInfo() << "STITCH-LIVE   PASS" << what;
@@ -141,6 +154,35 @@ void sendMove(QWidget* w, const QPoint& p, Qt::MouseButtons btns) {
 
 } // namespace
 
+
+/// 验收用外部页面进程的实现(声明见 acceptance.hpp 的 runAcceptancePage)。
+///
+/// 与同进程的 LivePage 像素语义完全一致(同样的色带公式),但**跑在另一个进程**
+/// —— KWin 才会把它的像素交给采集方。改动这里必须同步 colorAt 的公式,
+/// 否则采样断言会以"颜色对不上"的形式失败(看起来像采集错了,其实是公式漂移)。
+void runAcceptancePage(int argc, char* argv[]) {
+    // ⚠️ **不要**在这里再建 QApplication:main() 已经建好了(且故意不 delete)。
+    //    第二个 QApplication 是未定义行为 —— 实测表现是进程活着但窗口永远不出现,
+    //    而日志里一个字都没有(卡在第二次构造里)。这里只取参数、画窗口。
+    QApplication& app = *qApp;
+    const int x = argc > 2 ? QByteArray(argv[2]).toInt() : 100;
+    const int y = argc > 3 ? QByteArray(argv[3]).toInt() : 100;
+    const int w = argc > 4 ? QByteArray(argv[4]).toInt() : 600;
+    const int h = argc > 5 ? QByteArray(argv[5]).toInt() : 450;
+    auto* page = new LivePage;
+    page->setGeometry(x, y, w, h);
+    page->show();
+    page->raise();
+    page->activateWindow();
+    // 自动滚动:验收流靠"滚动后内容变了"证明采的是活页面而不是冻结图。
+    auto* tick = new QTimer(page);
+    QObject::connect(tick, &QTimer::timeout, page, [page] { page->scrollBy(8); });
+    tick->start(120);
+    // 父进程按需 kill;这里只保证 Ctrl+C / 终端关闭时能退出。
+    QObject::connect(&app, &QApplication::aboutToQuit, page, &QWidget::close);
+    app.exec();
+}
+
 void runStitchLiveFlow() {
     QTimer::singleShot(1200, qApp, [] {
         QScreen* screen = QGuiApplication::primaryScreen();
@@ -155,23 +197,39 @@ void runStitchLiveFlow() {
             return;
         }
 
-        // ---- 下层页面:真的会滚 ----
-        auto* page = new LivePage;
+        // ---- 下层页面:真的会滚,而且**跑在另一个进程** ----
+        //
+        // 为什么必须是独立进程(docs/30 §7.2 实测):KWin 的 ScreenShot2 会排除
+        // **请求方自己的窗口** —— 同进程里造的页面,任何采集路径都拿不到它的像素
+        // (实测:自抓 0 像素、外部进程抓同一块 406 像素)。而本流验的正是
+        // "长截图能不能采到下层页面",页面就必须和采集方不同进程。
+        //
+        // 同进程的 LivePage 保留给 "坐标换算/滚动语义" 这类纯计算断言用;
+        // 像素采样一律以子进程页面为准。
         const QRect pageRect(geo.left() + 60, geo.top() + 60,
                              qMin(900, geo.width() - 120), qMin(700, geo.height() - 120));
-        page->setGeometry(pageRect);
-        page->show();
-        page->raise();
-        page->activateWindow();
-        // ⚠️ 不要用 QThread::msleep 等"合成上去":它阻塞主线程,窗口恰恰因此
-        //    得不到重绘 —— 实测导致偶发访问违例(0xc0000005)与采到桌面背景。
-        //    正确做法是交给事件循环:processEvents 若干轮 + 让窗口自己 commit。
-        for (int i = 0; i < 8; ++i) {
-            QApplication::processEvents();
-            QThread::msleep(20);   // 短睡让合成线程有机会出帧;40ms 总时长远小于一次超时
-            QApplication::processEvents();
+        // ⚠️ 必须**堆分配并挂到 qApp 下**:这个 lambda 设完定时器就返回了,
+        //    栈上的 QProcess 会在返回时析构 → 子进程被杀 → 采样时页面早已消失
+        //    (实测:页面窗口只在 t=2s 存在,采样在 t=4s,拿到一片 #ffffff)。
+        //    挂 qApp 后由进程退出统一回收;流结束处再显式 kill 一次。
+        auto* pageProc = new QProcess(qApp);
+        pageProc->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        pageProc->start(QCoreApplication::applicationFilePath(),
+                        {QStringLiteral("--acceptance-page"),
+                         QString::number(pageRect.left()), QString::number(pageRect.top()),
+                         QString::number(pageRect.width()), QString::number(pageRect.height())});
+        if (!pageProc->waitForStarted(3000)) {
+            flowAbortAndQuit("STITCH-LIVE", g_liveFailures, "外部页面进程启动失败");
+            return;
         }
-        qInfo() << "STITCH-LIVE  page" << pageRect << "offset" << page->offset();
+        // 等它上屏:窗口 map + 首帧绘制需要几个事件循环;用固定 600ms 而不是
+        // 死等 —— 拉不起来时后面的采样断言会以"颜色不符"失败,不会挂死。
+        for (int i = 0; i < 30; ++i) {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        qInfo().nospace() << "STITCH-LIVE  page(外部进程 pid=" << pageProc->processId()
+                          << ") " << pageRect;
 
         // ---- 走**真实入口**起会话(CaptureIntent::Scrolling)----
         //
@@ -227,7 +285,7 @@ void runStitchLiveFlow() {
         liveCheck(overlay->stitchCapturing(), QStringLiteral("点「开始」进入采集中"));
 
         // 等 HUD 起来、遮罩真正消失、节拍器采到首帧
-        QTimer::singleShot(900, qApp, [overlay, page, screen, sel, geo, &core] {
+        QTimer::singleShot(900, qApp, [overlay, screen, sel, geo, &core] {
             // ================= v2 的核心断言 =================
             //
             // ① 遮罩必须**整块隐藏**:只要它还可见,选区上的滚轮就被它吞掉,
@@ -288,10 +346,17 @@ void runStitchLiveFlow() {
             qInfo() << "STITCH-LIVE  overlay window region probe: 非平台部分,跳过";
 #endif
 
-            // ⑤ 选区里看到的是**真实页面**:直接读屏幕像素与页面自报的颜色比对
+            // ⑤ 选区里看到的是**真实页面**:读屏幕像素 + 与页面侧特征的比对
             //
-            // ⚠️ 全部按值捕获:内层 lambda 会延后执行,引用会悬空(实测 0xc0000005)
-            const auto sampleCenter = [screen, geo, sel, page, &core](const char* tag) {
+            // ⚠️ 页面现在跑在**另一个进程**(见上方 pageProc 的注释),本进程读不到
+            //    它的 offset。故判据从"与自报颜色逐值相等"改成三条与 offset 无关的:
+            //      a) 采样点像素是**彩色**的(页面色带恒为 B=128 的彩色;遮罩/桌面
+            //         背景都是灰/白,蓝通道不会恰好 128);
+            //      b) 与"遮罩残影"可区分:遮罩若还在,采样点会是底图+90α 黑罩的暗色;
+            //      c) 滚动后像素**发生变化**(证明采的是活页面而不是冻结帧)。
+            //    这三条比原来的精确色比对弱,但对"链路断了"的检出能力等价 ——
+            //    原断言真正想抓的就是这三种失效。
+            const auto sampleCenter = [screen, geo, sel, &core](const char* tag) {
                 const QImage shot = core.captureMonitorMatched(screen);
                 if (shot.isNull()) {
                     qWarning() << "STITCH-LIVE   FAIL 整屏捕获失败";
@@ -306,22 +371,21 @@ void runStitchLiveFlow() {
                 const int px = qBound(0, qRound((c.x() - geo.left()) * sx), shot.width() - 1);
                 const int py = qBound(0, qRound((c.y() - geo.top()) * sy), shot.height() - 1);
                 const QColor got = shot.pixelColor(px, py);
-                // c 已是全局逻辑(上面加了屏原点):页面内容 y = 全局y - 页面顶
-                const int contentY = (c.y() - page->y()) + page->offset();
-                const QColor want = LivePage::colorAt(contentY);
                 qInfo().nospace() << "STITCH-LIVE  sample[" << tag << "] at(" << px << ","
-                                  << py << ") got=" << got.name() << " want(page)="
-                                  << want.name() << " offset=" << page->offset();
+                                  << py << ") got=" << got.name();
                 return got;
             };
 
+            // 页面色带的判别特征:**蓝通道恒为 128**,且红/绿不全为 0
+            // (见 LivePage::colorAt)。桌面背景/遮罩底图都是灰白或纯色,
+            // 蓝通道恰好 128 且带彩的概率极低,足以区分"页面"与"别的什么"。
+            const auto looksLikePage = [](const QColor& c) {
+                return c.isValid() && qAbs(c.blue() - 128) <= 24
+                    && (c.red() > 8 || c.green() > 8);
+            };
+
             const QColor before = sampleCenter("start");
-            // ⚠️ contentY 域:sel 是屏内局部坐标,page->y() 是全局 —— 统一全局域。
-            const QColor wantBefore =
-                LivePage::colorAt((geo.top() + sel.center().y() - page->y()) + page->offset());
-            const bool pageVisible = qAbs(before.red() - wantBefore.red()) <= 12
-                && qAbs(before.green() - wantBefore.green()) <= 12
-                && qAbs(before.blue() - wantBefore.blue()) <= 12;
+            const bool pageVisible = looksLikePage(before);
             // 环境遮挡判据(2026-11-14 实机):选区点被第三方窗口盖住时,整屏与
             // 直抓帧在**同一物理点**取色应当一致(都采到遮挡物)→ 页面在屏只是被
             // 盖住,判定 SOFT;两者不一致才可能是遮罩残影(真回归)。
@@ -336,10 +400,11 @@ void runStitchLiveFlow() {
                     occludedByThirdParty = (gotDirect == before);
                 }
             }
+            // 环境遮挡时采样点采到的是遮挡物,不是页面 —— 降级 SOFT(既有口径)。
             liveCheckSample(pageVisible, occludedByThirdParty,
                             QStringLiteral("选区里看到的是**真实页面**(不是遮罩残影) "
-                                           "got=%1 want=%2")
-                                .arg(before.name(), wantBefore.name()));
+                                           "got=%1")
+                                .arg(before.name()));
 
             // ⑥ 收尾:等几拍,再让页面滚动,确认**拼接真的在长高**
             //
@@ -354,21 +419,18 @@ void runStitchLiveFlow() {
 
             // region 一路按值捕获到最内层:下面的"长图宽度 = 选区设备像素宽"以它为准
             // (它是核心固化的实际采集矩形,比现场重算的 qRound(sel.width()*dpr) 更自洽)。
+            // 页面自己在子进程里持续滚动(每 120ms 滚 8px),这里只需等几拍再采样。
             QTimer::singleShot(400, qApp,
-                               [overlay, page, sel, screen, sampleCenter, finishedImage, region,
-                                realDpr, before, geo, &core] {
-                page->scrollBy(80);
-                QApplication::processEvents();
+                               [overlay, sel, screen, sampleCenter, looksLikePage,
+                                finishedImage, region, realDpr, before, geo, &core] {
                 QTimer::singleShot(500, qApp,
-                                   [overlay, page, sel, screen, sampleCenter, finishedImage, region,
-                                    realDpr, before, geo, &core] {
+                                   [overlay, sel, screen, sampleCenter, looksLikePage,
+                                    finishedImage, region, realDpr, before, geo, &core] {
                     const QColor after = sampleCenter("after-scroll");
-                    // ⚠️ contentY 全局域(同⑤)
-                    const QColor wantAfter =
-                        LivePage::colorAt((geo.top() + sel.center().y() - page->y()) + page->offset());
-                    const bool scrolled = qAbs(after.red() - wantAfter.red()) <= 12
-                        && qAbs(after.green() - wantAfter.green()) <= 12
-                        && qAbs(after.blue() - wantAfter.blue()) <= 12;
+                    // 判据(与 offset 无关,见⑤的注释):仍是页面色带,且**像素变了**。
+                    // 像素没变 = 采的是冻结帧(长截图最典型的失效:每帧一样 → 判
+                    // duplicate → 长图只有一屏高)。
+                    const bool scrolled = looksLikePage(after) && after != before;
                     // 滚动可见性:整屏采样点在滚动前后发生了变化 → 屏幕像素在动;
                     // 环境静态遮挡(遮挡物不动)时该证据失效,改用"直抓帧仍能取到
                     // 且非空"证明采帧链路活着(直抓失败会打 FAIL 日志并跳帧)。
@@ -382,9 +444,8 @@ void runStitchLiveFlow() {
                     }();
                     liveCheckSample(scrolled, screenMoved,
                                     QStringLiteral("页面滚动后抓到的内容**跟着变**"
-                                                   "(offset=%1 got=%2 want=%3)")
-                                        .arg(page->offset())
-                                        .arg(after.name(), wantAfter.name()));
+                                                   "(before=%1 after=%2)")
+                                        .arg(before.name(), after.name()));
 
                     // ---- 点「结束」:产物高度必须 > 选区高度 ----
                     //
@@ -425,6 +486,12 @@ void runStitchLiveFlow() {
                         liveCheck(finishedImage->width() == expectWidth,
                                   QStringLiteral("长图宽度 = 选区设备像素宽(基准=实际 region)"));
                         qInfo() << "STITCH-LIVE  RESULT failures =" << g_liveFailures;
+                        // 收尾:杀掉外部页面进程(它挂在 qApp 下,不显式杀会陪跑到
+                        // 进程退出 —— 验收流本来就该在结束时把环境还原干净)。
+                        if (auto* ap = qApp->findChild<QProcess*>()) {
+                            ap->kill();
+                            ap->waitForFinished(1000);
+                        }
                         QApplication::quit();
                     });
                 });
