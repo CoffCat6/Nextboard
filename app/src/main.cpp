@@ -540,7 +540,8 @@ int main(int argc, char* argv[]) {
     // 产品路径不再为断言维持一串活绑定。
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
-        if (arg.endsWith(QStringLiteral("-flow")) || arg == QLatin1String("--todo-groups")) {
+        if (arg.endsWith(QStringLiteral("-flow")) || arg == QLatin1String("--todo-groups")
+            || arg == QLatin1String("--overlay-screen-flow")) {
             nb::PanelWindow::setAcceptanceModeForNextInstance();
             break;
         }
@@ -587,6 +588,7 @@ int main(int argc, char* argv[]) {
     bool updateFlow = false;
     bool todoGroups = false;
     bool dumpMonitors = false;
+    QString overlayScreenTarget;   // --overlay-screen-flow <屏名>
     bool captureToolbarFlow = false;
     bool smartCaptureFlow = false;
     bool smartLiveFlow = false;
@@ -641,6 +643,9 @@ int main(int argc, char* argv[]) {
         // 多屏配对自检:打印两端显示器清单并核对按名配对/底图自洽性。
         else if (arg == QLatin1String("--dump-monitors"))
             dumpMonitors = true;
+        // 多屏遮罩落屏自检:把光标移到指定屏,再走真实截图入口看遮罩建在哪。
+        else if (arg == QLatin1String("--overlay-screen-flow") && i + 1 < argc)
+            overlayScreenTarget = QString::fromLocal8Bit(argv[++i]);
         // 框选浮条 + 标注态验收:真遮罩 + 真鼠标事件,断言标注落点与合成图
         // (见 host/capture_toolbar_flow.cpp)。不写库,故不进 --data-dir 门禁。
         else if (arg == QLatin1String("--capture-toolbar-flow"))
@@ -713,6 +718,10 @@ int main(int argc, char* argv[]) {
     }
     if (todoGroups) runFlow([&panel] { nb::reportTodoGroups(panel); });
     if (dumpMonitors) runFlow([] { nb::reportMonitors(); });
+    if (!overlayScreenTarget.isEmpty()) {
+        nb::setAcceptancePanel(&panel);
+        runFlow([&overlayScreenTarget] { nb::runOverlayScreenHotkeyFlow(overlayScreenTarget); });
+    }
     if (captureToolbarFlow) runFlow([] { nb::runCaptureToolbarFlow(); });
     if (smartCaptureFlow) runFlow([] { nb::runSmartCaptureFlow(); });
     if (smartLiveFlow) runFlow([] { nb::runSmartLiveFlow(); });

@@ -11,6 +11,8 @@
 //    acceptance* 成员 + PanelWindow 的验收钩子(见 panel_window.hpp 注释)。
 #pragma once
 
+#include <QString>
+
 namespace nb {
 
 class PanelWindow;
@@ -167,6 +169,25 @@ void runAcceptancePage(int argc, char* argv[]);
 /// 配上后取到的底图尺寸是否与该屏几何自洽。用于验证/回归"多屏位置与分辨率
 /// 混乱"这一缺陷(根因是两端枚举顺序不同却按索引配对)。
 void reportMonitors();
+
+/// 多屏遮罩落屏自检(--overlay-screen-flow <屏名>)
+///
+/// 把光标移到指定屏的中心,然后真正走 startCaptureSession(Region),打印
+/// 实际建了哪几块遮罩、各在哪块屏上。用于回归"captureAllScreens=false 时
+/// 遮罩该跟随光标所在屏"这条语义 —— 这是纯几何+状态,不该依赖人工点鼠标。
+///
+/// 屏名取 QScreen::name()(如 eDP-1 / DP-1)。找不到该屏时如实报错退出。
+void runOverlayScreenFlow(const QString& targetScreen);
+
+/// 多屏遮罩落屏自检(真实热键链路)
+///
+/// 与 runOverlayScreenFlow 的差别:**先显示面板并放到光标屏,再走
+/// startCaptureAfterHidingPanel** —— 完整复刻用户按热键的时序。
+/// runOverlayScreenFlow 只验"直接建遮罩",测不出面板参与时的交互问题。
+void runOverlayScreenHotkeyFlow(const QString& targetScreen);
+/// 登记/读取验收用面板(main.cpp 在 runFlow 分支里登记)。
+void setAcceptancePanel(PanelWindow* panel);
+PanelWindow* acceptancePanel();
 
 /// 待办编辑卡片的**字段顺序**验收(--todo-layout-flow):
 /// 文档要求"第一行标题、第二行备注"。这两块曾整体写反(备注跑到了标题上面),

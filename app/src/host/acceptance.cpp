@@ -15,8 +15,11 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QCursor>
 #include <QScreen>
+#include <QStringList>
 #include <QTime>
+#include "capture/capture_session.hpp"
 #include <QTimer>
 #include <QVariant>
 #include <QVariantMap>
@@ -821,6 +824,140 @@ void runRestoreFlow(PanelWindow& panel) {
                             });
                         });
                     });
+                });
+            });
+        });
+    });
+}
+
+
+void runOverlayScreenFlow(const QString& targetScreen) {
+    QTimer::singleShot(1200, qApp, [targetScreen] {
+        QScreen* target = nullptr;
+        for (QScreen* s : QGuiApplication::screens()) {
+            if (s->name() == targetScreen) { target = s; break; }
+        }
+        if (!target) {
+            qWarning() << "OVERLAY-SCREEN FAIL 找不到屏" << targetScreen;
+            QCoreApplication::exit(2);
+            return;
+        }
+        // 把光标移到目标屏中心 —— 这是产品判定"光标屏"的依据
+        QCursor::setPos(target->geometry().center());
+        QApplication::processEvents();
+        const QPoint cursor = QCursor::pos();
+        QScreen* at = QGuiApplication::screenAt(cursor);
+        qInfo().nospace() << "OVERLAY-SCREEN 目标屏=" << target->name()
+                          << " 光标=(" << cursor.x() << "," << cursor.y() << ")"
+                          << " screenAt=" << (at ? at->name() : QStringLiteral("(null)"));
+        for (QScreen* s : QGuiApplication::screens()) {
+            qInfo().nospace() << "  " << s->name() << " " << s->geometry()
+                              << " contains(cursor)=" << s->geometry().contains(cursor);
+        }
+
+        // 真正走产品入口
+        nb::startCaptureSession(nb::CaptureIntent::Region);
+        QApplication::processEvents();
+
+        // 收集遮罩并报告各自落在哪块屏
+        int failures = 0;
+        QStringList covered;
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            auto* o = qobject_cast<OverlayWidget*>(w);
+            if (!o || !o->isVisible()) continue;
+            QScreen* s = o->screen();
+            const QString name = s ? s->name() : QStringLiteral("(null)");
+            covered << name;
+            qInfo().nospace() << "  遮罩 on " << name << " geom=" << o->geometry()
+                              << " 底图=" << (o->hasFrozenImage()
+                                                  ? QStringLiteral("已就绪")
+                                                  : QStringLiteral("异步补图中"));
+        }
+        qInfo().nospace() << "OVERLAY-SCREEN 建了 " << covered.size() << " 块遮罩: "
+                          << covered.join(QStringLiteral(", "));
+        // ⚠️ 保持显示 1.5s:让外部脚本能用 X11 读到**真实**窗口几何。
+        //    K14 记录过"Qt 的 pos() 与合成器实际位置不一致",只信 Qt 内部值
+        //    会把"遮罩画错屏"误判成"没问题"。
+        QApplication::processEvents();
+
+        // 断言:光标所在屏必须有遮罩。这是 captureAllScreens 两种取值下都成立的语义。
+        const QString want = at ? at->name() : QString();
+        if (!want.isEmpty() && !covered.contains(want)) {
+            qWarning().nospace() << "OVERLAY-SCREEN FAIL 光标屏 " << want
+                                 << " 上没有遮罩(实际: " << covered.join(QStringLiteral(", ")) << ")";
+            ++failures;
+        } else {
+            qInfo().nospace() << "OVERLAY-SCREEN PASS 光标屏 " << want << " 上有遮罩";
+        }
+        qInfo() << "OVERLAY-SCREEN RESULT failures =" << failures;
+
+        // 清理:保持 1.5s 供外部核对真实几何,再关会话退出
+        QTimer::singleShot(1500, qApp, [] {
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                if (auto* o = qobject_cast<OverlayWidget*>(w)) o->close();
+            }
+            QTimer::singleShot(300, qApp, [] { QCoreApplication::quit(); });
+        });
+    });
+}
+
+/// 当前验收所用的 PanelWindow(main.cpp 的 runFlow 前设置)。
+/// 不用 qApp property:它要走 QVariant 元类型,而 PanelWindow 未注册 —— 会在
+/// 运行期静默拿到空指针,表现为"拿不到 PanelWindow"。
+static PanelWindow* g_acceptancePanel = nullptr;
+PanelWindow* acceptancePanel() { return g_acceptancePanel; }
+void setAcceptancePanel(PanelWindow* p) { g_acceptancePanel = p; }
+
+void runOverlayScreenHotkeyFlow(const QString& targetScreen) {
+    QTimer::singleShot(1200, qApp, [targetScreen] {
+        QScreen* target = nullptr;
+        for (QScreen* s : QGuiApplication::screens())
+            if (s->name() == targetScreen) { target = s; break; }
+        if (!target) {
+            qWarning() << "OVERLAY-HOTKEY FAIL 找不到屏" << targetScreen;
+            QCoreApplication::exit(2);
+            return;
+        }
+        // ① 光标放到目标屏
+        QCursor::setPos(target->geometry().center());
+        QApplication::processEvents();
+        // ② 面板显示在光标处(产品里由热键 A 的 showAtCursor 完成)
+        PanelWindow* panel = acceptancePanel();
+        panel->showAtCursor();
+        QApplication::processEvents();
+        qInfo().nospace() << "OVERLAY-HOTKEY 面板显示于 cursor=(" << QCursor::pos().x()
+                          << "," << QCursor::pos().y() << ") screen="
+                          << (QGuiApplication::screenAt(QCursor::pos())
+                                  ? QGuiApplication::screenAt(QCursor::pos())->name()
+                                  : QStringLiteral("(null)"));
+        // ③ 等面板真正上屏(与真实时序一致)
+        QTimer::singleShot(300, [target, panel] {
+            // ④ 走**产品同一入口**:收起面板 + 建立会话
+            nb::startCaptureAfterHidingPanel(*panel, nb::CaptureIntent::Region);
+            QApplication::processEvents();
+            QTimer::singleShot(400, [target] {
+                QStringList covered;
+                for (QWidget* w : QApplication::topLevelWidgets()) {
+                    auto* o = qobject_cast<OverlayWidget*>(w);
+                    if (!o || !o->isVisible()) continue;
+                    QScreen* s = o->screen();
+                    covered << (s ? s->name() : QStringLiteral("(null)"));
+                    qInfo().nospace() << "  遮罩 on " << (s ? s->name() : QStringLiteral("(null)"))
+                                      << " geom=" << o->geometry();
+                }
+                int failures = 0;
+                if (!covered.contains(target->name())) {
+                    qWarning().nospace() << "OVERLAY-HOTKEY FAIL 目标屏 " << target->name()
+                                         << " 无遮罩(实际: " << covered.join(QStringLiteral(",")) << ")";
+                    ++failures;
+                } else {
+                    qInfo().nospace() << "OVERLAY-HOTKEY PASS 目标屏 " << target->name() << " 有遮罩";
+                }
+                qInfo() << "OVERLAY-HOTKEY RESULT failures =" << failures;
+                QTimer::singleShot(1200, qApp, [] {
+                    for (QWidget* w : QApplication::topLevelWidgets())
+                        if (auto* o = qobject_cast<OverlayWidget*>(w)) o->close();
+                    QTimer::singleShot(300, qApp, [] { QCoreApplication::quit(); });
                 });
             });
         });
