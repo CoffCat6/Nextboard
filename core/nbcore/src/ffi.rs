@@ -1038,6 +1038,20 @@ unsafe fn write_rgba_out(
     Ok(())
 }
 
+fn capture_backend_name() -> String {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return match crate::capture::backend::backend() {
+            crate::capture::Backend::KWin => "kwin".to_string(),
+            crate::capture::Backend::Xcap => "xcap".to_string(),
+        };
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        "xcap".to_string()
+    }
+}
+
 fn dispatch(method: &str, req: &serde_json::Value) -> Result<serde_json::Value, AppError> {
     match method {
         // ---- 条目查询/操作 ----
@@ -1090,6 +1104,10 @@ fn dispatch(method: &str, req: &serde_json::Value) -> Result<serde_json::Value, 
         // ⚠️ 不要用数组下标配对 —— 两端枚举顺序不同(见 capture.rs 的说明)。
         //    几何为**物理像素**(xcap 口径);Qt 侧几何是逻辑像素,混合 DPI 下不等。
         "list_monitors" => Ok(serde_json::to_value(crate::capture::monitors())?),
+        // 当前采集后端名(docs/30 `4.2,诊断用):"kwin" / "xcap"。
+        // 宿主只写进 trace 日志,不参与选路 —— 选路在 capture.rs 内部一次定型。
+        // 非 Linux 平台返回 "xcap"(Windows 走 GDI,名字对齐既有术语)。
+        "capture_backend" => Ok(serde_json::Value::String(capture_backend_name())),
         // 覆盖设置条目标签(S5.2);tags 为字符串数组
         "set_entry_tags" => {
             let core = crate::core::Core::get()?;

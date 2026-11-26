@@ -1512,6 +1512,7 @@ dependencies = [
  "geo-clipper",
  "geo-types",
  "image",
+ "libc",
  "log",
  "nalgebra",
  "ndarray",
@@ -1532,7 +1533,9 @@ dependencies = [
  "uuid",
  "windows",
  "xcap",
+ "zbus",
  "zip",
+ "zvariant",
 ]
 
 [[package]]

@@ -4,8 +4,101 @@
 //! GetDpiForMonitor,返回物理像素)。**会话层不迁移**:遮罩窗口/编辑器/贴图由
 //! C++ 宿主实现(02-migration-core.md §2.2),本模块只提供枚举、整屏捕获与
 //! 裁剪等数据能力,供 FFI RGBA 通道(nb_capture_monitor / nb_capture_crop)使用。
+//!
+//! ## Linux:KWin 优先(docs/30 §4.2)
+//!
+//! Wayland 会话下 xcap 会走 xdg-desktop-portal Screenshot —— 合成器把**整个桌面**
+//! 编码成 PNG 落盘、客户端再解码裁剪,实测 **638~660ms/屏**(三屏 ≈1.9s,
+//! 用户体感"按了热键要等两秒")。KDE 自带的 `org.kde.KWin.ScreenShot2` 直接给
+//! 原始像素,同机 **10~43ms/屏**。故 Linux 上整屏/区域采集**先试 KWin**,失败
+//! (服务不在 / 名字对不上 / 非 KDE / 格式不支持)再回退 xcap。
+//!
+//! 枚举仍走 xcap:宿主用 `QScreen` 几何布置遮罩,核心只需"给这个名字的屏交图";
+//! 且 randr 枚举只有 6.8ms,不是瓶颈。顺带绕开 xcap 的两个 Wayland 缺陷:
+//! `capture_region` 漏加显示器原点、`Monitor::width()` 统一除以全局最大缩放。
+//!
+//! 逃生口:`NB_CAPTURE_BACKEND=xcap` 强制走旧路径(A/B 对照与排障)。
 
 use crate::error::{AppError, AppResult};
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod kwin;
+
+/// Linux 采集后端选路(探测一次 + 缓存;失败降级由调用点负责)。
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod backend {
+    use super::kwin::KWinCapture;
+    use super::CapturedImage;
+    use crate::error::AppResult;
+    use std::sync::OnceLock;
+
+    /// 当前会话可用的采集后端。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Backend {
+        /// KDE ScreenShot2:DBus 原始像素,10~43ms/屏。
+        KWin,
+        /// xcap(Windows GDI / X11 GetImage / portal PNG)。
+        Xcap,
+    }
+
+    /// 一次探测、全体复用:会话中途装/卸 KWin 不是真实场景,而每次采集都查
+    /// 一遍总线等于白送一次 DBus 往返。
+    static PROBED: OnceLock<Backend> = OnceLock::new();
+
+    pub fn backend() -> Backend {
+        *PROBED.get_or_init(|| {
+            // 逃生口:NB_CAPTURE_BACKEND=xcap 时强制走旧路径(排障/A/B)。
+            if let Ok(v) = std::env::var("NB_CAPTURE_BACKEND") {
+                if v.eq_ignore_ascii_case("xcap") {
+                    log::info!("采集后端:KWin 已被 NB_CAPTURE_BACKEND=xcap 关闭");
+                    return Backend::Xcap;
+                }
+            }
+            match zbus::blocking::Connection::session() {
+                Ok(conn) => {
+                    if KWinCapture::service_present(&conn) {
+                        log::info!("采集后端:KWin ScreenShot2(DBus 原始像素)");
+                        Backend::KWin
+                    } else {
+                        log::info!("采集后端:xcap(org.kde.KWin 不在总线上)");
+                        Backend::Xcap
+                    }
+                }
+                Err(err) => {
+                    log::info!("采集后端:xcap(会话总线不可用: {err})");
+                    Backend::Xcap
+                }
+            }
+        })
+    }
+
+    /// KWin 采集一次;**非 KWin 后端或连接失败返回 None**,由调用点回退 xcap。
+    ///
+    /// 返回 `Some(Err)` 表示"确实调用了 KWin 但失败"(InvalidScreen / 格式不支持),
+    /// 这类错误同样该回退,但要在日志里留下真实原因 —— 否则用户只会看到
+    /// "截图变成了 600ms",无从判断是配置问题还是 KWin 出了问题。
+    pub fn try_kwin<F>(name: &str, f: F) -> Option<AppResult<CapturedImage>>
+    where
+        F: FnOnce(&KWinCapture) -> AppResult<CapturedImage>,
+    {
+        if backend() != Backend::KWin {
+            return None;
+        }
+        match KWinCapture::connect() {
+            Ok(client) => Some(f(&client).map_err(|err| {
+                log::warn!("KWin 采集 {name} 失败,本次回退 xcap: {err}");
+                err
+            })),
+            Err(err) => {
+                log::warn!("KWin 采集连接失败,回退 xcap: {err}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use backend::Backend;
 
 /// 显示器几何信息(物理像素,全局虚拟屏幕坐标系)。
 ///
@@ -108,6 +201,20 @@ impl ScreenCapturer for XCapCapturer {
             height,
         })
     }
+}
+
+
+/// 会话是否为 Wayland(与 xcap 的 `wayland_detect` 同源判据)。
+///
+/// 为什么不复用 xcap 的:它是 `pub(super)`/私有模块,**不是公开 API**;
+/// 而判据只有两行环境变量,自己写一份反而更稳(不随依赖升级漂移),
+/// 且口径必须与 xcap 完全一致 —— 否则会出现"我们认为走 X11、xcap 走 portal"
+/// 的分叉,坐标域就对不上了。
+#[cfg(not(windows))]
+fn wayland_session_detected() -> bool {
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    session.eq_ignore_ascii_case("wayland") || display.to_lowercase().contains("wayland")
 }
 
 /// 枚举全部显示器;失败时返回空表(调用方自行兜底)。
@@ -213,7 +320,16 @@ pub fn match_monitor<'a>(monitors: &'a [MonitorInfo], hint: &MonitorHint) -> Opt
 /// 宿主传 `QScreen` 的 name/x/y/width/height/DPR,这里用 [`match_monitor`]
 /// 选出对应显示器 —— 不再用索引(两端枚举顺序不同)或纯坐标(混合 DPI 下
 /// Qt 是逻辑像素)配对。配对失败时报错,不静默取别的屏。
+///
+/// Linux 顺序(docs/30 `4.2):**先按 name 走 KWin**(10~43ms),失败再走 xcap
+/// (Wayland 下 xcap 是 portal 整桌面 PNG,638~660ms/屏)。KWin 只认 output 名,
+/// 恰好与 `QScreen::name()` 同源。
 pub fn capture_monitor_matched(hint: &MonitorHint) -> AppResult<CapturedImage> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(image) = kwin_capture_checked(hint) {
+        return Ok(image);
+    }
+
     let list = monitors();
     if list.is_empty() {
         return Err(AppError::Internal("枚举显示器为空".into()));
@@ -239,17 +355,117 @@ pub fn capture_monitor_matched(hint: &MonitorHint) -> AppResult<CapturedImage> {
     XCapCapturer.capture(target)
 }
 
+/// KWin 整屏采集 + 几何校验(仅 Linux/KDE)。`None` = 走不了,让调用方回退 xcap。
+///
+/// **所有失败都在这里被吞成 `None` 并记日志**:快路失败的唯一正确反应是走慢路,
+/// 而不是让截图整个挂掉。日志里保留真实原因 —— 否则用户只看到"截图突然慢
+/// 15 倍",无从判断是配置还是合成器出了问题。
+///
+/// 校验只看**宽高比**:名字指错屏时宽高比几乎必然不同(16:9 vs 16:10 vs 竖屏
+/// 9:16),而"完美同比例的另一块屏"实践中不存在。反过来,**尺寸口径差异必须
+/// 放过** —— Qt 的 `QScreen::devicePixelRatio()` 在 XWayland 混合 DPI 下会与实际
+/// 输出 scale 脱节(实测 DP-1 报 1.5 而 KWin 报 1.0),宿主本来就用底图实拍尺寸
+/// 推导 DPR(OverlayWidget::dpr),这里硬卡尺寸会把整条快路关掉。
+#[cfg(all(unix, not(target_os = "macos")))]
+fn kwin_capture_checked(hint: &MonitorHint) -> Option<CapturedImage> {
+    if hint.name.is_empty() || hint.width == 0 || hint.height == 0 {
+        return None;
+    }
+    let name = hint.name.clone();
+    let hint_ratio = hint.width as f32 / hint.height as f32;
+    // 闭包需要 owned String(它可能在阻塞调用期间跨越错误路径),而外层还要
+    // 用 name 记日志 —— 故各持一份,不做借用。
+    let name_for_call = name.clone();
+    let outcome =
+        backend::try_kwin(&name, move |client| client.capture_screen(&name_for_call, true))?;
+    let image = match outcome {
+        Ok(image) => image,
+        Err(err) => {
+            log::warn!("KWin 整屏采集 {name} 失败,本次回退 xcap: {err}");
+            return None;
+        }
+    };
+    let got_ratio = image.width as f32 / image.height as f32;
+    if (got_ratio - hint_ratio).abs() / hint_ratio > 0.015 {
+        log::warn!(
+            "KWin 返回的 {}x{}(比例 {:.3})与屏幕 {}x{}(比例 {:.3})不符,疑似 output 名指错屏,回退 xcap",
+            image.width, image.height, got_ratio, hint.width, hint.height, hint_ratio
+        );
+        return None;
+    }
+    Some(image)
+}
+
+
+/// KWin 区域采集:整屏一次 + 内存裁剪(仅 Linux/KDE)。`None` = 走不了,调用方回退 xcap。
+///
+/// 为什么是"整屏 + 裁剪"而不是 KWin 的 `CaptureArea`:`CaptureArea` 吃**逻辑**桌面
+/// 坐标,KWin 自己的 per-output scale 与 Qt 在 XWayland 下看到的全局 scale 不是一回事
+/// (实测 HDMI-A-1:KWin scale=1.0、Qt dpr=1.5),三方对齐错一步就是"长截图拼错了屏"。
+/// 整屏 + 内存裁剪多一次 20ms 的采集(仍是 xcap 的 1/35),但坐标域就是设备像素,
+/// 与拼接契约天然一致,不需要任何换算。
+///
+/// 尺寸必须与请求**完全相等**才交给上层:拼接会逐帧校验宽度,钳制过的帧一旦混进去
+/// 就是错位长图。越界时返回 `None` 让调用方走 xcap(它有自己的越界报错)。
+#[cfg(all(unix, not(target_os = "macos")))]
+fn kwin_capture_region(
+    hint: &MonitorHint,
+    region_x: u32,
+    region_y: u32,
+    region_w: u32,
+    region_h: u32,
+) -> Option<CapturedImage> {
+    let full = kwin_capture_checked(hint)?;
+    match crop_rgba(
+        &full.rgba,
+        full.width,
+        full.height,
+        region_x as i32,
+        region_y as i32,
+        region_w,
+        region_h,
+    ) {
+        Ok(image) if image.width == region_w && image.height == region_h => Some(image),
+        Ok(image) => {
+            log::warn!(
+                "KWin 区域采集被钳制(请求 {}x{} @{},{},实得 {}x{}),本次回退 xcap",
+                region_w, region_h, region_x, region_y, image.width, image.height
+            );
+            None
+        }
+        Err(err) => {
+            log::warn!("KWin 区域采集裁剪失败,本次回退 xcap: {err}");
+            None
+        }
+    }
+}
+
 /// 捕获指定序号的显示器(序号对应 [`monitors`] 的返回顺序)。
 ///
 /// ⚠️ **索引配对不可跨模块使用**:本函数的序号是 xcap 的枚举顺序,与 Qt 的
 ///    `QGuiApplication::screens()` 顺序**不一致**(Qt 主屏在前、xcap 主屏在后)。
-///    宿主按屏布置遮罩时应改用 [`capture_monitor_by_name`]。
+///    宿主按屏布置遮罩时应改用 [`capture_monitor_matched`]。
 ///    保留本入口是为兼容既有调用方(如 `--screenshot` 的单屏场景)。
 pub fn capture_monitor(index: u32) -> AppResult<CapturedImage> {
     let list = monitors();
     let target = list.get(index as usize).ok_or_else(|| {
         AppError::InvalidInput(format!("显示器序号越界: {index}(共 {} 台)", list.len()))
     })?;
+    // 有 name 就走 KWin(docs/30):枚举拿到的 name 与 KWin output 同源。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !target.name.is_empty() {
+        let geometry = MonitorHint {
+            name: target.name.clone(),
+            x: target.x,
+            y: target.y,
+            width: target.width,
+            height: target.height,
+            dpr: 1.0,
+        };
+        if let Some(image) = kwin_capture_checked(&geometry) {
+            return Ok(image);
+        }
+    }
     XCapCapturer.capture(target)
 }
 
@@ -260,6 +476,14 @@ pub fn capture_monitor(index: u32) -> AppResult<CapturedImage> {
 /// 长截图按固定节拍反复采同一块区域。走「capture_monitor_matched 整屏 + crop_rgba」
 /// 每帧要搬整屏(4K 约 33MB)再拷一份裁剪图,而实际需要的只有选区那一小块。
 /// xcap 本身就提供 monitor.capture_region(相对坐标、带越界校验),直接用它。
+///
+/// ## Linux:KWin 也走整屏 + 内存裁剪(docs/30 `4.2)
+///
+/// KWin 的 CaptureArea 吃**逻辑桌面坐标**,而 KWin 自己的 per-output scale 与 Qt
+/// 在 XWayland 下看到的全局 scale 并不是一回事(实测 HDMI-A-1:KWin scale=1.0、
+/// Qt dpr=1.5)。按逻辑坐标换算需要三方对齐,错一步就是"长截图拼错了屏"。
+/// 整屏 + 内存裁剪只多一次 24ms 的采集(仍是 portal 的 1/25),且坐标域就是
+/// 设备像素 —— 与拼接契约天然一致,不需要任何换算。
 ///
 /// ## 与整屏捕获的两点不同
 ///
@@ -278,6 +502,26 @@ pub fn capture_monitor_region(
         return Err(AppError::InvalidInput(format!(
             "选区尺寸为 0: {region_w}x{region_h}"
         )));
+    }
+    // ---- KWin 区域采集:整屏一次 + 内存裁剪(docs/30 §7.2)----
+    //
+    // 实测(HDMI-A-1 1080x1920,选区 600x450):
+    //   整屏 ScreenShot2      19.5ms
+    //   内存裁剪              0.48ms
+    //   合计                  20.0ms  ← 走这里
+    //   现 xcap 区域采集     701.1ms
+    // **35 倍**差距,且不是换后端换来的:根因是 xcap 的 Wayland 区域采集
+    // 每次都重抓整桌面 PNG。"整屏一次 + 内存裁剪"本来就是正确的采样模型。
+    //
+    // ⚠️ 关于「KWin 排除请求方自己的窗口」:实测同进程自抓 0 像素、外部进程
+    //    抓同一块 406 像素。这只影响**验收流**(它的被测页面是本进程的窗口),
+    //    不影响真实使用 —— 长截图时遮罩已隐藏,用户滚的是**别的应用**的窗口,
+    //    KWin 完全能采到(实测色数 561,画面内容完整)。
+    //
+    // 尺寸契约不放宽:裁剪结果必须与请求完全相等,否则拼接会错位。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(image) = kwin_capture_region(hint, region_x, region_y, region_w, region_h) {
+        return Ok(image);
     }
     let all = xcap::Monitor::all()?;
     if all.is_empty() {
@@ -317,25 +561,27 @@ pub fn capture_monitor_region(
         .find(|m| m.name().ok().as_deref() == Some(target.name.as_str()))
         .ok_or_else(|| AppError::Internal("目标显示器已消失".into()))?;
 
-    // ---- 缩放屏(2026-11-14,Linux XWayland 实测):xcap 的 capture_region
-    // 吃**逻辑**坐标(monitor.width()/height() 也是逻辑),而 capture_image()
-    // 返回**物理**像素图 —— 同一类型两个入口的坐标域不一致(xcap 0.9.8 Linux
-    // 后端缺陷,实验:region_probe.rs)。拼接契约要求帧 = 选区**设备像素**,
-    // 若把逻辑图直接回给宿主,append 的逐帧宽度校验必炸;若插值放大,指纹与
-    // 像素保真都毁。故缩放屏(scale≠1)改走「整屏物理图 + 物理域裁剪」,
-    // 与 hasRegionCapture=false 的旧回退路径同一实现 —— 每帧多一次整屏拷贝
-    // (4K ≈ 33MB),但正确性优先;无缩放屏(scale==1)逻辑=物理,直抓路径
-    // 坐标域一致,保持低成本直抓。
+    // ---- 什么时候**不能**用 xcap 的 capture_region(2026-11-24,docs/30 §3 R3)----
+    //
+    // 两个独立缺陷,任一命中就得改成"整屏 + 内存裁剪":
+    //   ① 缩放屏:xcap 的 capture_region 吃**逻辑**坐标(monitor.width() 也是逻辑),
+    //      而 capture_image() 返回**物理**像素图 —— 同一类型两个入口坐标域不一致
+    //      (xcap 0.9.8,实测 region_probe.rs)。拼接契约要求帧 = 选区**设备像素**,
+    //      直接把逻辑图回给宿主,append 的逐帧宽度校验必炸。
+    //   ② Wayland 会话:xcap 的 linux/capture.rs 在 Wayland 分支把 **region 相对
+    //      坐标**直接交给整桌面截图,漏加了显示器原点(xorg 分支才加了)。
+    //      非主屏的选区会从整桌面左上角裁 —— 用户看到"长截图内容错位",
+    //      而主屏(原点 0,0)把问题彻底掩盖。
+    //
+    // 两条都靠"整屏物理图 + 物理域裁剪"绕开:每帧多一次整屏拷贝(4K ≈ 33MB),
+    // 但坐标域就是设备像素,与拼接契约天然一致。Windows 两个缺陷都不存在
+    // (GDI 直抓的坐标域本就是物理),保持低成本直抓(原语义,勿动)。
     let (mw, mh) = (monitor.width()?, monitor.height()?);
     let scale = monitor.scale_factor().unwrap_or(1.0);
-    // ⚠️ 缩放分支只适用**非 Windows**:xcap 两平台的 width() 口径不同 ——
-    //   Windows = dmPelsWidth(物理像素,150% 屏 2560 报 2560),且 GDI 直抓
-    //   的坐标域就是物理,设备像素 region 可直喂(原语义,勿动);
-    //   Linux = 逻辑像素(已除 scale),capture_region 吃逻辑坐标 —— 只有
-    //   Linux 缩放屏才需要"整屏物理 + 物理裁剪"的转换。
-    let needs_logical_convert = !cfg!(windows) && !(scale > 0.9 && scale < 1.1);
-    if !needs_logical_convert {
-        // 无缩放:逻辑=物理,直抓(带可读的越界错误,xcap 原生报错不易定位)
+    let scaled_screen = !(scale > 0.9 && scale < 1.1);
+    let wayland_session = !cfg!(windows) && wayland_session_detected();
+    if !scaled_screen && !wayland_session {
+        // 无缩放且非 Wayland:逻辑=物理,直抓(带可读的越界错误)
         if region_w > mw || region_h > mh || region_x.saturating_add(region_w) > mw
             || region_y.saturating_add(region_h) > mh
         {
