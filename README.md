@@ -35,6 +35,7 @@ Windows 桌面一体化效率板:**剪贴板历史 + 截图(框选/全屏/编辑
 | [docs/20-todo-sticky-note.md](./docs/20-todo-sticky-note.md) | 待办贴屏(桌面便签):数据模型(v7)、FFI 契约、窗口与贴边/半隐藏设计、实现记录与踩坑 |
 | [docs/21-todo-title-note.md](./docs/21-todo-title-note.md) | 待办「标题 + 备注」分离:数据模型(v8)、FTS 纳入备注、编辑卡片/列表/便签三处口径 |
 | [docs/29-linux-migration.md](./docs/29-linux-migration.md) | Linux 迁移:平台耦合面盘点、硬阻断清单、X11/Wayland 策略决策、M0–M4 里程碑与逐文件 checklist |
+| [docs/30-linux-capture-performance.md](./docs/30-linux-capture-performance.md) | Linux 截图延迟与常驻内存:**已落地** KWin ScreenShot2 后端(640ms→46ms/屏)、去 150ms、懒抓底图、热键唤醒;含实测否决项(mallopt、区域采集走 KWin)与遗留项 |
 | [docs/theme.md](./docs/theme.md) | 视觉规范:色板、尺度、组件语言(Theme.qml 的出处) |
 | [docs/progress.md](./docs/progress.md) | 逐日开发记录与实测数据(踩坑与结论的唯一权威来源) |
 
