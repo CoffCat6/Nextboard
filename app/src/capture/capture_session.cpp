@@ -6,6 +6,7 @@
 #include "host/core_bridge.hpp"
 #include "host/image_save.hpp"
 #include "panel/core_facade.hpp"
+#include "panel/panel_window.hpp"   // startCaptureAfterHidingPanel
 #include "host/memory_probe.hpp"
 #include "host/alloc_tuning.hpp"
 #include "host/app_paths.hpp"
@@ -955,6 +956,23 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
 }
 
 // ---- OverlayWidget ----
+
+void startCaptureAfterHidingPanel(PanelWindow& panel, CaptureIntent intent,
+                                  CaptureDone onCaptured) {
+    panel.hideForCapture();
+#if defined(Q_OS_WIN)
+    // Windows:见头文件注释 —— hide() 之后必须等面板真的消失,否则会被拍进画面。
+    // 这条是 docs/progress.md 记录的第一代实测结论,本次**没有**在 Windows 上复核过,
+    // 故按"不动既有行为"处理。复核方式:Windows 上按热键后看截图里有无面板残影;
+    // 若确认干净,再考虑与 Linux 对齐(而不是反过来把 Linux 的等待加回去)。
+    QTimer::singleShot(150, qApp, [intent, onCaptured] {
+        startCaptureSession(intent, onCaptured);
+    });
+#else
+    // Linux:同步开始。采集本身 11~50ms,再排定时器只会多绕一圈事件循环。
+    startCaptureSession(intent, onCaptured);
+#endif
+}
 
 void startDelayedCapture(int seconds, CaptureIntent intent, CaptureDone onCaptured) {
     if (seconds <= 0) {

@@ -163,13 +163,10 @@ void Tray::buildMenu() {
     // 但若用户已用热键把面板切回列表,设置上下文就断了 —— 这里给一条常驻直达入口。
     m_menu->addAction("设置", [this] { m_panel.showSettings(); });
     m_menu->addSeparator();
-    // 截图 / 贴图入口(对齐第一代托盘):截图前先收起面板,否则面板会被拍进画面。
-    // 2026-11-24(docs/30 §4.3):150ms 等待已删 —— hideForCapture 先打透明再隐藏,
-    // 实测 KWin 下 hide() 后立即抓屏 30/30 次干净。托盘菜单自己那层弹出窗口由
-    // QMenu 在触发后立即关闭,与面板同一时序。
+    // 截图 / 贴图入口(对齐第一代托盘):收起面板后开始会话。
+    // 平台差异(Windows 需等一帧,否则面板入画)收在 startCaptureAfterHidingPanel 里。
     const auto capture = [this](CaptureIntent intent) {
-        m_panel.hideForCapture();
-        startCaptureSession(intent);
+        startCaptureAfterHidingPanel(m_panel, intent);
     };
     m_menu->addAction("矩形截图", [capture] { capture(CaptureIntent::Region); });
     m_menu->addAction("全屏截图", [capture] { capture(CaptureIntent::Fullscreen); });
@@ -182,10 +179,10 @@ void Tray::buildMenu() {
     connect(m_delayAction, &QAction::triggered, this, [this] {
         // 与即时截图同理:面板必须先收起,否则倒计时浮层会被拍进画面。
         // 这里仍需一点延迟 —— 倒计时依赖"菜单已关闭"的干净画面,而
-        // startDelayedCapture 会立刻 show 一个置顶浮层(docs/30 §4.3 只删
-        // 即时截图那条路径的等待)。
+        // startDelayedCapture 会立刻 show 一个置顶浮层(docs/30 §4.3 只收敛了
+        // 即时截图那条路径)。
         m_panel.hideForCapture();
-        QTimer::singleShot(80, qApp, [] {
+        QTimer::singleShot(kDelayedOverlayDelayMs, qApp, [] {
             startDelayedCapture(captureDelaySeconds(), CaptureIntent::Region);
         });
     });

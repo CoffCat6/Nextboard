@@ -389,11 +389,9 @@ void hidePanelThenCapture(PanelWindow& panel, CaptureIntent intent,
         return;
     }
     g_lastCaptureRequestMs = now;
-    panel.hideForCapture();
-    // 同步开始:采集本身已经足够快(KWin 整屏 10~48ms),再排一个 0 定时器
-    // 只会让"热键→遮罩"多绕一圈事件循环。会话进行中的重入由 startCaptureSession
-    // 的 pruneOverlays() 拦住(既有契约),不依赖这里做延迟去重。
-    startCaptureSession(intent, onCaptured);
+    // 收起面板 + 开始会话:平台差异(Windows 要等一帧)收在
+    // startCaptureAfterHidingPanel 里一份,四个入口共用。
+    startCaptureAfterHidingPanel(panel, intent, onCaptured);
 }
 
 } // namespace
@@ -481,10 +479,12 @@ Hotkeys::Hotkeys(PanelWindow& panel, CoreBridge& core, QObject* parent)
                 break;
             case Action::CaptureDelayed:
                 // 延时截图(F16):等 N 秒再框选(等待秒数取设置,与托盘入口同一取值口径)。
-                // 这里仍留 80ms:倒计时浮层会立刻上屏,必须等面板真的走完
-                // hide 的绘制队列,否则会出现"倒计时数字和面板同框"的一帧。
+                //
+                // 仍需一点延迟:startDelayedCapture 会立刻 show 一个置顶倒计时浮层,
+                // 必须等面板走完 hide 的绘制队列,否则出现"倒计时数字与面板同框"。
+                // 数值按平台区分 —— Windows 这里的等待从来是 150ms,不动它。
                 m_panel.hideForCapture();
-                QTimer::singleShot(80, qApp, [] {
+                QTimer::singleShot(kDelayedOverlayDelayMs, qApp, [] {
                     startDelayedCapture(captureDelaySeconds(), CaptureIntent::Region);
                 });
                 break;

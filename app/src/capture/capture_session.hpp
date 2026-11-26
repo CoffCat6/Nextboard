@@ -27,6 +27,8 @@ class QJsonObject;
 
 namespace nb {
 
+class PanelWindow;   // startCaptureAfterHidingPanel 只用到它的 hide/隐藏语义
+
 struct OcrLineBox;   // host/core_bridge.hpp(图中取字的行数据;此处只需前向声明)
 
 class AnnotationToolbar;   // 二级条共享控件(编辑器/浮条同一类)
@@ -54,6 +56,35 @@ using CaptureDone = std::function<void(const QString& entryId)>;
 /// 编辑器只保留唯一入口 = 右键编辑(主面板条目右键 / 贴图右键),框选链路的编辑
 /// 能力由**浮条工具栏**承担。原先的 allowEditor 参数随之移除。
 void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured = {});
+
+/// 延时截图入口收起面板后的等待(ms)。
+///
+/// 为什么需要:startDelayedCapture 会立刻 show 一个置顶倒计时浮层,必须等
+/// 面板走完 hide 的绘制队列,否则出现"倒计时数字与面板同框"的一帧。
+///
+/// 为什么按平台区分:Windows 侧这条路径原本就是 150ms(与即时截图同一历史取值),
+/// 本次只收敛了 Linux 的即时截图,**不**顺带改 Windows 的既有行为。
+#if defined(Q_OS_WIN)
+constexpr int kDelayedOverlayDelayMs = 150;
+#else
+constexpr int kDelayedOverlayDelayMs = 80;
+#endif
+
+/// 收起主面板并开始截图 —— **所有截图入口的唯一收口**(热键/托盘/快捷指令/OCR)。
+///
+/// 为什么要收口:`panel.hide()` 之后必须等面板真的消失,否则会被拍进画面。
+/// 这条时序**平台不同**:
+///
+/// - **Windows**:必须先 `hide()` 再等一帧(docs/progress.md 的第一代实测结论)。
+///   Windows 采集走 GDI BitBlt,GDI 的窗口合成语义与 KWin 完全不同 ——
+///   "Linux 上 hide 后立即抓屏 30/30 干净"**不能**推断 Windows 同样。
+/// - **Linux(KWin)**:ScreenShot2 拿的是合成器已提交的帧,`hide()` 后立即请求
+///   不会带回旧窗口;另有 `hideForCapture()` 的"先透明再隐藏"作为其它合成器的
+///   保险。故同步开始,省掉这 150ms(docs/30 §4.3)。
+///
+/// 平台差异只写在这里一份:四个入口各自写 `#if` 迟早会漂移。
+void startCaptureAfterHidingPanel(PanelWindow& panel, CaptureIntent intent,
+                                  CaptureDone onCaptured = {});
 
 /// 延时截图(F16):先弹一个置顶的倒计时数字(鼠标穿透),倒计时结束再启动会话。
 /// 用途:按下入口后有时间去展开菜单 / 等悬浮提示出现。seconds<=0 时等同立即截图。
