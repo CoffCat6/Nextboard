@@ -424,15 +424,42 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
     const QList<QScreen*> screens = QGuiApplication::screens();
     if (screens.isEmpty()) return;
 
-    // 找到光标所在屏(决策 D5)
-    int cursorScreen = 0;
+    // ---- 判定"这次该在哪块屏上框" ----
+    //
+    // 判据顺序(2026-11-26 重写,原实现只看 QCursor::pos()):
+    //   ① **当前活动窗口所在屏** —— 这是用户"正在看哪里"最可靠的信号。
+    //      鼠标可能停在任务栏/边缘/另一块屏上,而注意力在活动窗口上;
+    //      而 XWayland 下 QCursor::pos() 与会话状态的关系并不可靠(见下)。
+    //   ② 退到 QCursor::pos() 所在屏。
+    //   ③ 都拿不到就用主屏。
+    //
+    // 为什么不再把光标当唯一判据:XWayland 里**指针的真实位置由合成器持有**,
+    // 客户端读到的坐标可能滞后于用户的实际操作(移动后立刻按热键尤其明显)。
+    // 把它当作唯一依据时,表现就是"遮罩总落在上一次光标所在的那块屏"。
+    //
+    // 记录全部输入,便于用户复现时一眼看出是哪一步判错了。
     const QPoint cursor = QCursor::pos();
+    int cursorScreen = -1;
     for (int i = 0; i < screens.size(); ++i) {
-        if (screens[i]->geometry().contains(cursor)) {
-            cursorScreen = i;
-            break;
-        }
+        if (screens[i]->geometry().contains(cursor)) { cursorScreen = i; break; }
     }
+
+    int activeScreen = -1;
+    if (QWidget* active = QApplication::activeWindow()) {
+        QScreen* s = active->screen();   // QWidget::screen() 已含窗口句柄回退
+        if (s) activeScreen = int(screens.indexOf(s));
+    }
+
+    int targetScreen = activeScreen >= 0 ? activeScreen : cursorScreen;
+    if (targetScreen < 0) targetScreen = 0;   // 兜底:主屏(Qt 把主屏排在最前)
+    qInfo().nospace() << "截图落屏判定: 光标=(" << cursor.x() << "," << cursor.y()
+                      << ") -> 屏" << cursorScreen
+                      << "; 活动窗口屏=" << activeScreen
+                      << "; 采用屏=" << targetScreen
+                      << " (" << (screens[targetScreen] ? screens[targetScreen]->name()
+                                                       : QStringLiteral("?"))
+                      << ")";
+    cursorScreen = targetScreen;
 
     CoreBridge& core = CoreBridge::instance();
     // ⚠️ 多屏配对必须由**核心按屏描述**完成,不能用索引 —— 这是
