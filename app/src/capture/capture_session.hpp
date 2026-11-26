@@ -106,6 +106,21 @@ public:
     static constexpr int kBarAlphaMinimal = 179;
     /// 应用档位(只接受三档,其余按半透处理)。
     void setBarAlpha(int alpha);
+
+    // ---- 冻结底图的懒加载(docs/30 §4.4)----
+    //
+    // 多屏会话默认只为**光标所在屏**抓底图(其余屏 4K 一张 22MB,三屏 58MB)。
+    // 其余屏的遮罩先以"无底图"状态建立(纯暗底),指针首次进入该屏时才抓 ——
+    // KWin 采集 10~50ms,用户从看到遮罩到把指针移过去的时间里早就完成了。
+    //
+    // 契约:emit frozenRequested() 是**同步**的(直连槽当场采集并 setFrozenImage),
+    // 所以调用点 emit 之后就能认为底图已就绪;拿不到(采集失败)时仍是空图,
+    // 此时本屏不允许确认选区(否则会裁出一张空图入库)。
+    bool hasFrozenImage() const { return !m_frozen.isNull(); }
+    const QImage& frozenImage() const { return m_frozen; }
+    void setFrozenImage(const QImage& image);
+    /// 无底图时的兜底:同步请求会话层补抓(见上)。
+    void ensureFrozenImage();
     /// 当前档位(循环切换用)。
     int barAlpha() const { return m_barAlpha; }
     /// 切到下一档并写回设置(一键循环,不弹滑块 —— 浮条空间紧张且截图时不该精细调节)。
@@ -210,6 +225,9 @@ signals:
     void cancelled();
     /// 用户在本遮罩上有鼠标/键盘动作 —— 会话据此重置空闲超时(S6.1)。
     void activity();
+    /// 本屏底图尚未抓取(懒加载,见 ensureFrozenImage)。**同步**信号:
+    /// 接收方须在本槽内完成采集并 setFrozenImage。
+    void frozenRequested();
 
     /// 长截图:请求采集一帧。
     ///

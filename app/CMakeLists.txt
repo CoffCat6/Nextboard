@@ -65,6 +65,7 @@ add_executable(nextboard WIN32
     src/host/text_edit_flow.cpp
     src/host/core_bridge.cpp
     src/host/memory_probe.cpp
+    src/host/alloc_tuning.cpp
     src/host/session_caps.cpp
     src/host/hotkey_portal.cpp
     src/panel/panel_window.cpp

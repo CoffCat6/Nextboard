@@ -303,6 +303,19 @@ QImage CoreBridge::captureMonitorMatched(const QRect& geo, const QString& name, 
                   &releaseCoreBuffer, buffer);
 }
 
+QString CoreBridge::captureBackendName() {
+    // 缓存:后端在进程内是 OnceLock,不会变。而这条只在 trace 日志里用,
+    // 没理由每次截图都过一次 FFI + JSON 解析。
+    static QString cached;
+    static bool resolved = false;
+    if (resolved) return cached;
+    resolved = true;
+    const QJsonObject resp = call(QStringLiteral("capture_backend"));
+    cached = resp.value("ok").toBool() ? resp.value("data").toString() : QStringLiteral("unknown");
+    if (cached.isEmpty()) cached = QStringLiteral("unknown");
+    return cached;
+}
+
 QJsonArray CoreBridge::listMonitors() {
     const QJsonObject resp = call(QStringLiteral("list_monitors"));
     if (!resp.value("ok").toBool()) return {};

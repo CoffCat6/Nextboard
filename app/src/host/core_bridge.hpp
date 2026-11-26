@@ -203,6 +203,14 @@ public:
     /// 核心是否提供"直抓选区"(旧 DLL 只能整屏 + 裁剪)。
     bool hasRegionCapture() const { return m_captureMonitorRegion != nullptr; }
 
+    /// 当前实际使用的采集后端名(docs/30 §4.2):"kwin" / "xcap" / "unknown"。
+    ///
+    /// 只是**诊断口径**,不参与任何决策 —— 选路完全在核心侧(capture.rs 的
+    /// backend::backend())。宿主拿它写 trace 日志,让"这台机器到底走了哪条腿"
+    /// 在用户贴日志时一眼可见(否则"慢"永远只能靠猜)。
+    /// 走 JSON 门面而非新增 FFI 导出:一天调不到几次,不值得扩 ABI。
+    QString captureBackendName();
+
     /// 开始长截图会话:把「哪块屏、哪个矩形(设备像素)、什么上限」固化在核心侧。
     ///
     /// @param screen        采集所属屏幕(用它做配对,配对失败**硬失败**)。

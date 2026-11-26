@@ -37,8 +37,6 @@ unsigned long long procKb(const QByteArray& text, const char* key) {
 MemorySnapshot memorySnapshot() {
     MemorySnapshot snapshot;
 #if defined(Q_OS_WIN)
-    // EX 版才带 PrivateUsage;结构体首部与 PROCESS_MEMORY_COUNTERS 布局兼容,
-    // 故可把指针转成基类型传入(cb 仍填 EX 的大小)。
     PROCESS_MEMORY_COUNTERS_EX counters{};
     counters.cb = sizeof(counters);
     if (::GetProcessMemoryInfo(::GetCurrentProcess(),
@@ -49,23 +47,37 @@ MemorySnapshot memorySnapshot() {
         snapshot.peakWorkingSet = counters.PeakWorkingSetSize;
     }
 #else
-    // Linux(M0b):VmRSS/VmHWM(/proc/self/status)与 WorkingSet/Peak 同义;
-    // 私有内存取 /proc/self/smaps_rollup 的 Private_Clean+Private_Dirty
-    // (口径与 Win32 PrivateUsage 最接近;读不到时保持 0,日志侧自动省略)。
     QFile status(QStringLiteral("/proc/self/status"));
     if (status.open(QIODevice::ReadOnly | QIODevice::Text)) {
         const QByteArray text = status.readAll();
         snapshot.workingSet = procKb(text, "VmRSS");
         snapshot.peakWorkingSet = procKb(text, "VmHWM");
+        snapshot.anonRss = procKb(text, "RssAnon");
+        snapshot.fileRss = procKb(text, "RssFile");
     }
     QFile rollup(QStringLiteral("/proc/self/smaps_rollup"));
     if (rollup.open(QIODevice::ReadOnly | QIODevice::Text)) {
         const QByteArray text = rollup.readAll();
         snapshot.privateBytes =
             procKb(text, "Private_Clean") + procKb(text, "Private_Dirty");
+        snapshot.pss = procKb(text, "Pss");
     }
 #endif
     return snapshot;
+}
+
+QString memoryDetail(const MemorySnapshot& snapshot) {
+#if defined(Q_OS_WIN)
+    return QStringLiteral("工作集 %1 MB · 私有 %2 MB · 峰值 %3 MB")
+        .arg(toMb(snapshot.workingSet), toMb(snapshot.privateBytes),
+             toMb(snapshot.peakWorkingSet));
+#else
+    // Linux:PSS 与私有并列,RSS 也留着 —— 前者是"真实占用",后者是用户
+    // 在 System Monitor 里看到的那个数,排障时常被问"为什么你说是 84MB"。
+    return QStringLiteral("RSS %1 MB · PSS %2 MB · 私有 %3 MB · 匿名 %4 MB · 峰值 %5 MB")
+        .arg(toMb(snapshot.workingSet), toMb(snapshot.pss), toMb(snapshot.privateBytes),
+             toMb(snapshot.anonRss), toMb(snapshot.peakWorkingSet));
+#endif
 }
 
 QString memorySummary() {
@@ -74,12 +86,11 @@ QString memorySummary() {
         .arg(toMb(snapshot.workingSet), toMb(snapshot.privateBytes));
 }
 
+
 void logMemory(const char* tag) {
-    const MemorySnapshot snapshot = memorySnapshot();
-    qInfo().noquote() << QStringLiteral("mem[%1] 工作集 %2 MB · 私有 %3 MB · 峰值 %4 MB")
-                             .arg(QString::fromUtf8(tag), toMb(snapshot.workingSet),
-                                  toMb(snapshot.privateBytes),
-                                  toMb(snapshot.peakWorkingSet));
+    const MemorySnapshot s = memorySnapshot();
+    qInfo().noquote() << QStringLiteral("mem[%1] %2")
+                             .arg(QString::fromUtf8(tag), memoryDetail(s));
 }
 
 } // namespace nb
