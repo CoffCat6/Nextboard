@@ -52,12 +52,14 @@ install -m755 "$BUILD/$APP"        "$STAGE/usr/bin/"
 install -m755 "$BUILD/libnbcore.so" "$STAGE/usr/lib/"
 cp -P "$BUILD"/libonnxruntime.so*  "$STAGE/usr/bin/"
 cp -r "$BUILD/models"              "$STAGE/usr/bin/models"
-# ico 是多帧序列(9 个尺寸),直接 convert 会写成 -0..-8 一串;取最大帧(-1)
-# 作源再逐尺寸缩放。
+# ico 是多帧序列(9 个尺寸),直接转会写成 -0..-8 一串;取最大帧(-1)
+# 作源再逐尺寸缩放。IM6 的命令是 convert,IM7 改成 magick —— 两者都认。
 ICON_SRC="$WORK/icon-256.png"
-convert "$REPO_ROOT/app/resources/$APP.ico[-1]" "$ICON_SRC"
+IM=(convert)
+command -v convert >/dev/null 2>&1 || IM=(magick)
+"${IM[@]}" "$REPO_ROOT/app/resources/$APP.ico[-1]" "$ICON_SRC"
 for s in 256x256 128x128 64x64 48x48; do
-    convert "$ICON_SRC" -resize "${s/x*/}x${s/x*/}" \
+    "${IM[@]}" "$ICON_SRC" -resize "${s/x*/}x${s/x*/}" \
         "$STAGE/usr/share/icons/hicolor/$s/apps/$APP.png"
 done
 sed -e "s|@BINDIR@|$APP|g" -e "s|@VERSION@|$VERSION|g" "$PKG/nextboard.desktop.in" \
@@ -85,7 +87,15 @@ echo "== [2.5/5] QML 插件依赖兜底 =="
 # 把落在 $QT_ROOT/lib 里的缺失依赖连符号链接目标一起搬进 usr/lib;
 # 再 patchelf 统一多深度 RPATH(不同深度的 qml 子目录到 usr/lib 的
 # 相对层数不同,多入口按序尝试)。
-sudo apt-get install -y -qq patchelf >/dev/null 2>&1
+# patchelf 优先用已有的;缺了才按发行版装(CI 已在依赖步骤装好,本地 Debian/
+# Fedora/Arch 都能跑,不把脚本钉死在 apt 上)。
+if ! command -v patchelf >/dev/null 2>&1; then
+    if   command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y -qq patchelf >/dev/null 2>&1
+    elif command -v dnf     >/dev/null 2>&1; then sudo dnf install -y -q patchelf >/dev/null 2>&1
+    elif command -v pacman  >/dev/null 2>&1; then sudo pacman -S --noconfirm patchelf >/dev/null 2>&1
+    fi
+fi
+command -v patchelf >/dev/null 2>&1 || { echo "ERROR: 缺 patchelf(装好后重跑)"; exit 1; }
 for so in $(find "$STAGE/usr/qml" "$STAGE/usr/plugins" -name "*.so*" -type f 2>/dev/null); do
     for dep in $(ldd "$so" 2>/dev/null | awk '/=> \/.*\// {print $3}'); do
         case "$dep" in

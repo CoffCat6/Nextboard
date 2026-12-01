@@ -38,8 +38,14 @@ build_app() {
     fi
     [ -n "${QT6_DIR:-}" ] || { echo "!! 未找到 Qt6(需 ≥6.5):装 dev 包或 QT6_DIR=... 重跑"; exit 1; }
     echo "    Qt6_DIR = $QT6_DIR"
+    # 更新检查地址(docs/07):发布构建可用 NB_UPDATE_CHECK_URL=... 覆盖;
+    # 留空 = 功能禁用,与 CMake 默认一致。
+    extra_cmake=()
+    if [ -n "${NB_UPDATE_CHECK_URL:-}" ]; then
+        extra_cmake+=("-DNB_UPDATE_CHECK_URL=$NB_UPDATE_CHECK_URL")
+    fi
     cmake -S "$ROOT/app" -B "$ROOT/build-linux" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DQt6_DIR="$QT6_DIR"
+        -DQt6_DIR="$QT6_DIR" ${extra_cmake[@]+"${extra_cmake[@]}"}
     ninja -C "$ROOT/build-linux"
     echo "==> 完成:$ROOT/build-linux/nextboard(libnbcore.so 同目录,可直接运行)"
 }
