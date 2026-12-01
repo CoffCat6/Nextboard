@@ -138,20 +138,24 @@ public:
     /// 应用档位(只接受三档,其余按半透处理)。
     void setBarAlpha(int alpha);
 
-    // ---- 冻结底图的懒加载(docs/30 §4.4)----
+    // ---- 冻结底图的补齐(docs/30 §4.2)----
     //
-    // 多屏会话默认只为**光标所在屏**抓底图(其余屏 4K 一张 22MB,三屏 58MB)。
-    // 其余屏的遮罩先以"无底图"状态建立(纯暗底),指针首次进入该屏时才抓 ——
-    // KWin 采集 10~50ms,用户从看到遮罩到把指针移过去的时间里早就完成了。
+    // 多屏会话:判据屏(见 smart::decideCaptureScreen)**同步**抓,一建好就可框;
+    // 其余屏立即建遮罩但**异步补图**(工作线程采集,回 GUI 线程 setFrozenImage)。
+    // 异步补图失败时,该屏停在"正在准备该屏幕…",且 selectionUsable() 为 false。
     //
-    // 契约:emit frozenRequested() 是**同步**的(直连槽当场采集并 setFrozenImage),
-    // 所以调用点 emit 之后就能认为底图已就绪;拿不到(采集失败)时仍是空图,
-    // 此时本屏不允许确认选区(否则会裁出一张空图入库)。
+    // 兜底:`ensureFrozenImage()` 在用户按下鼠标那一刻**同步**再抓一次(见
+    // capture_session.cpp 里 frozenRequested 的槽)。这是失败后的**唯一**恢复
+    // 路径 —— 没有它,那块屏在整个会话里都框不了,只能取消重来。
     bool hasFrozenImage() const { return !m_frozen.isNull(); }
     const QImage& frozenImage() const { return m_frozen; }
     void setFrozenImage(const QImage& image);
-    /// 无底图时的兜底:同步请求会话层补抓(见上)。
+    /// 无底图时同步请求会话层补抓(见上;由 mousePressEvent 调用)。
     void ensureFrozenImage();
+    /// 验收用:清空本屏底图,复刻"异步补图失败"的中间态。
+    /// 只供 `--overlay-backfill-flow` 断言恢复路径真的接通了(信号无接收者时
+    /// 这种失效是完全静默的,日志里一个字都没有)。
+    void simulateBackfillFailureForTest();
     /// 当前档位(循环切换用)。
     int barAlpha() const { return m_barAlpha; }
     /// 切到下一档并写回设置(一键循环,不弹滑块 —— 浮条空间紧张且截图时不该精细调节)。
@@ -256,8 +260,12 @@ signals:
     void cancelled();
     /// 用户在本遮罩上有鼠标/键盘动作 —— 会话据此重置空闲超时(S6.1)。
     void activity();
-    /// 本屏底图尚未抓取(懒加载,见 ensureFrozenImage)。**同步**信号:
+    /// 本屏底图还空着(异步补图失败,见 ensureFrozenImage)。**同步**信号:
     /// 接收方须在本槽内完成采集并 setFrozenImage。
+    ///
+    /// ⚠️ 没有接收者时这条信号**完全静默** —— 不崩、不报、日志一个字都没有,
+    ///    表现只是"这块屏框了也确认不了"。所以 --overlay-backfill-flow 专门断言
+    ///    它有人接(并且做过"去掉接收者就变红"的反证)。
     void frozenRequested();
 
     /// 长截图:请求采集一帧。
@@ -319,12 +327,6 @@ private:
     bool selectionUsable() const;
 
     QImage m_frozen;          // 该屏冻结底图(物理像素)
-    /// 「冻结底图 + 半透明黑罩」预合成缓存(物理像素)。拖选/调框时选区一变就是
-    /// 一次全帧重绘,4K 上"整帧缩放绘制 + 罩填充"约 10ms/步,预合成后降为一次
-    /// 同格式 blit。惰性构建(首次拖选/调框时),内存代价一屏一张 QPixmap
-    /// (4K ≈ 33MB),随遮罩析构回收。见 maskedBase()。
-    QPixmap m_maskedBase;
-    qreal m_maskedBaseDpr = 0.0;
     int m_screenIndex;
     QScreen* m_screen = nullptr;
     // m_autoConfirm 已移除(2026-11-01):regionAutoConfirm 设置删除,
@@ -429,8 +431,6 @@ private:
     // 内嵌于遮罩窗口(不新建窗口),挂在选区底部;按钮走既有信号通道。
     bool toolbarVisible() const;
     QRect toolbarRect() const;              // 局部逻辑坐标(跟随选区/翻转)
-    /// 「冻结底图+黑罩」预合成(惰性;见 m_maskedBase 注释)。
-    const QPixmap& maskedBase();
     /// 选区变化后的**局部重绘**(拖选/调框的 mouseMove 用):旧∪新选区外扩盖住
     /// 边框/尺寸提示/手柄,浮条与二级条可见时并入其矩形。
     void updateForSelectionChange(const QRect& oldSel);

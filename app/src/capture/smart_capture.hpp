@@ -230,4 +230,51 @@ QVector<Candidate> probeElementAt(quintptr windowId, const QPoint& cursorGlobalP
 /// @return 每层一行:"L<depth> n=<子元素数> [..] …"
 QStringList dumpElementTree(quintptr windowId, int depth = 4, int maxPerLevel = 6);
 
+/// 当前**前台窗口**的外框矩形(虚拟桌面**绝对物理**像素;空 = 拿不到)。
+///
+/// 用于"这次截图该落在哪块屏":用户按热键时注意力在前台窗口上,而指针可能停在
+/// 任务栏、另一块屏的边角、或根本还没跟上用户的手。
+///
+/// ## 为什么不看 `QCursor::pos()`
+///
+/// XWayland 下**指针的真实位置由合成器持有**,客户端读到的坐标可能滞后于用户的
+/// 实际操作 —— 移动后立刻按热键时尤其明显(2026-11-26 实测)。把它当唯一依据,
+/// 表现就是"遮罩总落在上一次光标所在的那块屏"。
+///
+/// ## 为什么不看 `QApplication::activeWindow()`
+///
+/// 它的语义是"**本应用内**持有键盘焦点的顶层窗口",拿不到系统级前台窗口。更糟的是
+/// 调用点在 `panel.hideForCapture()` 之后 —— 面板已隐藏,本进程没有活动窗口,于是
+/// 它只会返回 null(实测 7/7 次都是 -1),看起来"判过了"而实际毫无信息来源。
+///
+/// ## 解析顺序(与 auto_paste.cpp 的 resolveForegroundPid 同源)
+///
+/// ① `_NET_ACTIVE_WINDOW`(WM 权威口径);
+/// ② `XGetInputFocus` —— 焦点是 `PointerRoot`/`None` 时按**指针下的窗口**解析,
+///    并沿父链上爬到第一个带 `_NET_FRAME_EXTENTS`/`_NET_WM_PID` 的框架窗
+///    (WM 的框架窗本身不带 PID)。
+/// 都拿不到 → 空矩形,由调用方回退。
+///
+/// ⚠️ 返回的坐标是 **X root 物理像素**,与 `QScreen::geometry()` 的逻辑像素不同
+/// 口径。换算必须走 `screenPhysicalRect()`(见该函数注释),不要自己减原点。
+///
+/// ⚠️ Windows 上是降级桩(返回空)。Windows 侧 `GetForegroundWindow()` 是另一个
+/// 待办,当前不改动既有行为。
+QRect foregroundWindowRect();
+
+/// 落屏判据的**唯一入口**:返回"这次该在哪块屏上框"的 `QScreen` 下标。
+///
+/// 抽成函数是为了让验收能直接断言判据本身,而不是只能看它落出来的遮罩 ——
+/// 后者在 `captureAllScreens=true`(默认)时**恒有遮罩**,验不出判错。
+///
+/// 判据顺序:① 前台窗口所在屏 → ② 指针所在屏 → ③ 主屏。
+///
+/// @param outSource   可选输出:命中的是哪一级(`foreground`/`cursor`/`primary`)。
+/// @param outForeground 可选输出:本次看到的前台窗口矩形(空 = 无/退化被剔除)。
+///                    一并输出是为了**只查一次** —— 前台查询要开一条 X 连接,
+///                    调用方各自再查一次既浪费又可能拿到不同结果(窗口在两次
+///                    查询之间失焦),那种日志会互相矛盾。
+/// @return 屏下标(总在 [0, screenCount) 内);无屏时 -1。
+int decideCaptureScreen(QString* outSource = nullptr, QRect* outForeground = nullptr);
+
 } // namespace nb::smart

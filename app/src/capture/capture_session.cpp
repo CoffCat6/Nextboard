@@ -426,40 +426,36 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
 
     // ---- 判定"这次该在哪块屏上框" ----
     //
-    // 判据顺序(2026-11-26 重写,原实现只看 QCursor::pos()):
-    //   ① **当前活动窗口所在屏** —— 这是用户"正在看哪里"最可靠的信号。
-    //      鼠标可能停在任务栏/边缘/另一块屏上,而注意力在活动窗口上;
-    //      而 XWayland 下 QCursor::pos() 与会话状态的关系并不可靠(见下)。
-    //   ② 退到 QCursor::pos() 所在屏。
-    //   ③ 都拿不到就用主屏。
+    // 判据本体在 smart::decideCaptureScreen(那里有完整的取舍理由与坐标口径注释),
+    // 抽出去是为了让验收能**直接断言判据**,而不是只能看它落出来的遮罩 ——
+    // 后者在 captureAllScreens=true(默认)时恒有遮罩,验不出判错。
     //
-    // 为什么不再把光标当唯一判据:XWayland 里**指针的真实位置由合成器持有**,
-    // 客户端读到的坐标可能滞后于用户的实际操作(移动后立刻按热键尤其明显)。
-    // 把它当作唯一依据时,表现就是"遮罩总落在上一次光标所在的那块屏"。
-    //
-    // 记录全部输入,便于用户复现时一眼看出是哪一步判错了。
-    const QPoint cursor = QCursor::pos();
-    int cursorScreen = -1;
-    for (int i = 0; i < screens.size(); ++i) {
-        if (screens[i]->geometry().contains(cursor)) { cursorScreen = i; break; }
+    // 这里只负责把结果当作"光标屏"继续往下用:变量的历史名字保留了(cursorScreen),
+    // 它现在的语义是"**主屏**"(这套代码里所有"光标屏"的判定都改用它:
+    // eager 同步抓、captureAllScreens=false 时建哪块遮罩)。
+    QString screenSource;
+    QRect foregroundRect;
+    int cursorScreen = smart::decideCaptureScreen(&screenSource, &foregroundRect);
+    {
+        // 判据全过程留痕:用户报"遮罩跑到别的屏"时,必须能一眼看出是哪一级判的。
+        // ⚠️ 前台矩形由 decideCaptureScreen 一并交出,**不要**在这里再查一次 ——
+        //    两次查询之间窗口可能失焦,日志会自相矛盾(实测过:同一行日志里
+        //    "采用屏=foreground" 与 "前台窗口=(无)" 同时出现)。
+        const QPoint cur = QCursor::pos();
+        qInfo().nospace() << "截图落屏判定: 光标=(" << cur.x() << "," << cur.y() << ")"
+                          << "; 前台窗口=" << (foregroundRect.isEmpty()
+                                                   ? QStringLiteral("(无)")
+                                                   : QStringLiteral("%1x%2@%3,%4")
+                                                         .arg(foregroundRect.width())
+                                                         .arg(foregroundRect.height())
+                                                         .arg(foregroundRect.x())
+                                                         .arg(foregroundRect.y()))
+                          << "; 采用屏=" << cursorScreen << " 来源=" << screenSource
+                          << " (" << (cursorScreen >= 0 && cursorScreen < screens.size()
+                                          ? screens[cursorScreen]->name()
+                                          : QStringLiteral("?"))
+                          << ")";
     }
-
-    int activeScreen = -1;
-    if (QWidget* active = QApplication::activeWindow()) {
-        QScreen* s = active->screen();   // QWidget::screen() 已含窗口句柄回退
-        if (s) activeScreen = int(screens.indexOf(s));
-    }
-
-    int targetScreen = activeScreen >= 0 ? activeScreen : cursorScreen;
-    if (targetScreen < 0) targetScreen = 0;   // 兜底:主屏(Qt 把主屏排在最前)
-    qInfo().nospace() << "截图落屏判定: 光标=(" << cursor.x() << "," << cursor.y()
-                      << ") -> 屏" << cursorScreen
-                      << "; 活动窗口屏=" << activeScreen
-                      << "; 采用屏=" << targetScreen
-                      << " (" << (screens[targetScreen] ? screens[targetScreen]->name()
-                                                       : QStringLiteral("?"))
-                      << ")";
-    cursorScreen = targetScreen;
 
     CoreBridge& core = CoreBridge::instance();
     // ⚠️ 多屏配对必须由**核心按屏描述**完成,不能用索引 —— 这是
@@ -567,35 +563,36 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
         qInfo() << "智能框选:已在设置中关闭,本次为纯手动框选";
     }
 
-    // ---- 光标屏同步抓,其余屏**后台异步**抓(2026-11-26 重做)----
+    // ---- 判据屏同步抓,其余屏**后台异步补图** ----
     //
     // 背景:每屏一张冻结底图是物理像素,三屏实测 58MB;1.5 倍屏上同一块逻辑
-    // 区域的像素数是 100% 屏的 2.25 倍。为了省这份内存,v1 曾把非光标屏做成
+    // 区域的像素数是 100% 屏的 2.25 倍。为了省这份内存,v1 曾把非判据屏做成
     // "**指针进入才抓**" —— 结果是用户看到副屏一片黑,要移动鼠标才出画面。
     // 那条路是错的:遮罩一旦显示,用户就认为它已经可用;黑屏不是"还没准备好",
     // 而是"看起来坏了"。
     //
-    // 现在:光标屏**同步**抓(遮罩立刻可用),其余屏**立即建遮罩但异步补图**:
-    // 遮罩显示一块中性的深色底(不再叠 90α 黑罩,视觉上就是"该屏正在就绪"),
+    // 现在:判据屏**同步**抓(遮罩立刻可用),其余屏**立即建遮罩但异步补图**:
+    // 遮罩显示一块中性的深色底(**不是** 90α 黑罩,视觉上是"该屏正在就绪"),
     // 后台线程抓完即换上真实底图。用户几乎不会看到中间态(KWin 11~50ms),
     // 但**即使看到也不会误以为坏了**。
     //
-    // 内存代价没有变差:异步抓完就持有,与 v1 的"懒加载最终状态"相同;
-    // 真正的省内存来自"不抓光标以外的屏"只在用户设置 captureAllScreens=false
-    // 时才发生(那是用户的显式选择)。
+    // ⚠️ 内存**没有**因此变少:补图完成后每块屏都持有一张整屏底图,与 v1 那个
+    //    "懒加载最终状态"相同。省内存的路径只有用户显式设置
+    //    captureAllScreens=false(只截当前屏)。docs/30 §6 曾把这写成"内存减半",
+    //    是错的,已在文档里更正 —— 别在这里再写一遍。
     for (int i = 0; i < screens.size(); ++i) {
         QScreen* screen = screens[i];
-        // 用**会话开头**定下的光标屏(上面已算好的 cursorScreen),不在这里
-        // 重新调 QCursor::pos():
+        // 用**会话开头**定下的主屏(上面已算好的 cursorScreen;变量名是历史遗留,
+        // 语义现在是"判据选出的屏"),不在这里重新调 QCursor::pos():
         //   ① 用户设置 captureAllScreens=false 的语义是"只截我按下热键时所在的屏";
         //   ② 循环里反复取位置,若鼠标恰好在这几毫秒内移动,会出现"主屏建了、
         //      副屏也建了"或"一块都没建"的边界抖动;
         //   ③ 更重要的是 cursorScreen 与 eager 判定必须同源,否则两块逻辑
         //      可能指向不同的屏 —— 表现为"关闭多屏后只能在主屏截图"。
         if (!allScreens && i != cursorScreen) {
-            continue;   // 用户显式关闭多屏:只给光标屏建遮罩(不建、不抓)
+            continue;   // 用户显式关闭多屏:只给主屏建遮罩(不建、不抓)
         }
-        // 光标屏同步抓(遮罩立刻可用);其余屏先占位,后台补图。
+        // 主屏同步抓(遮罩立刻可用);其余屏先占位,后台补图。
         const bool eager = (i == cursorScreen) || !allScreens;
         QImage frozen;
         if (eager) {
@@ -628,32 +625,82 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
         // ⚠️ 必须用工作线程:三屏时串行抓要 100ms+,而遮罩已经显示出来了,
         //    用户随时可能开始框选 —— 主线程卡住会表现为"界面僵住"。
         //    QImage 隐式共享,跨线程传值安全(拿到后只读)。
+        // ⚠️ QScreen 是 QObject:它的读取**只能在 GUI 线程**做。这里先把要用的
+        //    三件套取成纯值,再交给工作线程与兜底槽 —— 原来的 lambda 捕获
+        //    QScreen* 并在池线程里调 screen->name()/geometry(),那是在另一个
+        //    线程上读主线程对象。
+        const QRect geo = screen->geometry();
+        const QString screenName = screen->name();
+        const qreal dprValue = screen->devicePixelRatio();
         if (!eager) {
             QPointer<OverlayWidget> guard(overlay);
-            QThreadPool::globalInstance()->start([screen, guard, tracing, traceTimer] {
+            QThreadPool::globalInstance()->start([geo, screenName, dprValue, guard, tracing,
+                                                  traceTimer] {
                 QElapsedTimer t;
                 t.start();
                 // ⚠️ CoreBridge::captureMonitorMatched 内部有 FFI 互斥锁,
                 //    并发抓多屏时会串行 —— 这是刻意的(见 core_bridge 的 m_ffiMutex),
                 //    比让多个线程同时进核心安全得多。
-                const QImage img = CoreBridge::instance().captureMonitorMatched(screen);
+                const QImage img =
+                    CoreBridge::instance().captureMonitorMatched(geo, screenName, dprValue);
                 if (img.isNull()) {
-                    qWarning() << "异步补图:屏" << screen->name() << "抓取失败,该屏暂不可确认";
+                    // 不自暴自弃:本屏还留着"正在准备该屏幕…"的中间态,用户按下去
+                    // 会走 frozenRequested 兜底重抓(见下面的 connect)。
+                    qWarning().nospace() << "异步补图:屏 " << screenName
+                                         << " 抓取失败,该屏暂不可确认(按下鼠标可重试)";
                     return;
                 }
                 const qint64 ms = t.elapsed();
                 // 回 GUI 线程改遮罩(控件非线程安全)
-                QMetaObject::invokeMethod(qApp, [guard, img, tracing, traceTimer, ms] {
+                QMetaObject::invokeMethod(qApp, [guard, img, tracing, traceTimer, ms,
+                                                 screenName] {
                     if (!guard) return;
                     guard->setFrozenImage(img);
                     if (tracing) {
-                        qInfo().nospace() << "CAPTURE-TRACE 屏 " << img.width() << "x"
-                                          << img.height() << " 异步补图完成 " << ms << "ms"
+                        qInfo().nospace() << "CAPTURE-TRACE 屏 " << screenName << " "
+                                          << img.width() << "x" << img.height()
+                                          << " 异步补图完成 " << ms << "ms"
                                           << " (会话已 " << traceTimer.elapsed() << "ms)";
                     }
                 }, Qt::QueuedConnection);
             });
         }
+
+        // ---- 兜底重抓:底图为空时的**唯一恢复路径** ----
+        //
+        // 背景:遮罩一旦显示,用户就认为它可用了。若底图缺失而没人接手,
+        // 该屏会一直停在"正在准备该屏幕…",且 selectionUsable() 恒为 false ——
+        // 框了也确认不了,只能整个会话取消重来。这条 connect 就是那个接手者:
+        // 用户在该屏按下鼠标时,mousePressEvent 调 ensureFrozenImage() →
+        // emit 本信号 → 这里**同步**补抓一次(契约见 capture_session.hpp:147)。
+        //
+        // 为什么是同步而不是再丢回线程池:此刻用户的手已经按在屏上了,他要的是
+        // 立刻能框。KWin 采集 11~50ms,同步一次体感上就是"按下有点顿",比"框完
+        // 发现确认不了"好得多。而且失败过一次说明重试大概率还是失败,再异步
+        // 一次只会让用户再等一个未知时长。
+        //
+        // ⚠️ **所有遮罩都连**,不区分 eager/非 eager:同步抓的屏正常情况下构造时
+        //    就有图(抓不到就连遮罩都不建),看似不需要恢复 —— 但只要底图因为
+        //    任何原因变空(抓取被环境打断、未来某处清图、验收注入),没有这条槽
+        //    就是**永久卡死**。恢复路径不该有"理论上走不到"的分支。
+        //    (2026-12-01:验收流因落屏判据恰好选中干扰屏而走到过这条分支。)
+        QObject::connect(overlay, &OverlayWidget::frozenRequested, overlay,
+                         [overlay, geo, screenName, dprValue] {
+            if (overlay->hasFrozenImage()) return;
+            QElapsedTimer t;
+            t.start();
+            const QImage img =
+                CoreBridge::instance().captureMonitorMatched(geo, screenName, dprValue);
+            if (img.isNull()) {
+                qWarning().nospace() << "按需重抓:屏 " << screenName
+                                     << " 仍然失败,本屏保持不可确认";
+                return;
+            }
+            overlay->setFrozenImage(img);
+            qInfo().nospace() << "按需重抓:屏 " << screenName << " 补图成功 "
+                              << img.width() << "x" << img.height()
+                              << " (" << t.elapsed() << "ms)";
+        });
         overlay->setBarAlpha(barAlpha);   // 会话内三档可调,初始取设置
         overlay->applyAnnotationPrefs(data);   // 标注偏好(颜色/粗细/字号)跨会话记忆
         overlay->setAttribute(Qt::WA_DeleteOnClose);
@@ -668,9 +715,9 @@ void startCaptureSession(CaptureIntent intent, CaptureDone onCaptured) {
 
         // 冻结底图已在宿主侧(QImage 隐式共享,lambda 捕获代价为 0);
         // 裁剪仍走核心 RGBA 通道 nb_capture_crop,保持"有逻辑的归 Rust"。
-        // ⚠️ **不捕获构造期的 frozen**(docs/30 §4.4):懒加载屏在 connect 时底图还是
-        //    空的,按值捕获会一路带着空图去裁剪 —— 表现为"在副屏框选后入库空白"。
-        //    改为信号到达时向遮罩取当前底图(此时它一定已被 ensureFrozenImage 补上,
+        // ⚠️ **不捕获构造期的 frozen**(docs/30 §4.2):异步补图的屏在 connect 时
+        //    底图还是空的,按值捕获会一路带着空图去裁剪 —— 表现为"在副屏框选后
+        //    入库空白"。改为信号到达时向遮罩取当前底图(能走到这里就说明底图已补上,
         //    selectionUsable 也保证了没底图时确认按钮无效)。
         QObject::connect(overlay, &OverlayWidget::regionConfirmed, overlay,
                 [overlay](const QRect& physicalRect) {
@@ -1058,10 +1105,6 @@ OverlayWidget::OverlayWidget(QImage frozen, int screenIndex, QScreen* screen,
 void OverlayWidget::setFrozenImage(const QImage& image) {
     if (image.isNull()) return;
     m_frozen = image;
-    // 预合成缓存必须作废:它里面还是"旧底图 + 黑罩"(或空底),不重建就会
-    // 画出上一张图 —— 懒加载路径的经典残影。
-    m_maskedBase = QPixmap();
-    m_maskedBaseDpr = 0.0;
     update();
 }
 
@@ -1070,6 +1113,13 @@ void OverlayWidget::ensureFrozenImage() {
     // 同步:接收方(会话层)在本调用栈内采集并回填。拿不到就保持空图,
     // 由调用点决定"本屏暂时不能确认"(见 selectionUsable)。
     emit frozenRequested();
+}
+
+void OverlayWidget::simulateBackfillFailureForTest() {
+    // 把底图清成空 = 本屏回到"异步补图还没成功"的状态。**故意**不走
+    // setFrozenImage(它拒绝空图),这里要的就是那个空。
+    m_frozen = QImage();
+    update();
 }
 
 qreal OverlayWidget::dpr() const {
@@ -1380,8 +1430,8 @@ bool OverlayWidget::applyElementCandidate(const QRect& elementPhysical, const QS
 
 bool OverlayWidget::selectionUsable() const {
     const QRect sel = m_selection.normalized();
-    // 无底图 = 本屏还没抓(懒加载未完成):此时确认会裁出一张空白图入库,
-    // 不如让"完成/Enter"暂时无效 —— 用户一动鼠标就会补抓(见 ensureFrozenImage)。
+    // 无底图 = 本屏异步补图还没成功:此时确认会裁出一张空白图入库,不如让
+    // "完成/Enter"暂时无效 —— 用户一动鼠标/按下就会补抓(见 ensureFrozenImage)。
     if (m_frozen.isNull()) return false;
     return !sel.isNull() && sel.width() >= kMinSelection && sel.height() >= kMinSelection;
 }
@@ -1461,27 +1511,6 @@ void OverlayWidget::applyAdjustment(const QPoint& pos) {
     m_selection = r.intersected(rect());
 }
 
-const QPixmap& OverlayWidget::maskedBase() {
-    const qreal scale = dpr();
-    if (m_maskedBase.isNull() || m_maskedBaseDpr != scale) {
-        QImage img(size() * scale, QImage::Format_ARGB32_Premultiplied);
-        img.setDevicePixelRatio(scale);
-        QPainter p(&img);
-        // 与 paintEvent 的逐步路径完全同像素:冻结底图(物理→逻辑)+ 黑罩。
-        if (!m_frozen.isNull()) {
-            p.scale(1.0 / scale, 1.0 / scale);
-            p.drawImage(QPoint(0, 0), m_frozen);
-        } else {
-            p.fillRect(QRect(QPoint(0, 0), size()), QColor(30, 30, 34));
-        }
-        p.fillRect(QRect(QPoint(0, 0), size()), QColor(0, 0, 0, 90));
-        p.end();
-        m_maskedBase = QPixmap::fromImage(std::move(img));
-        m_maskedBaseDpr = scale;
-    }
-    return m_maskedBase;
-}
-
 void OverlayWidget::updateForSelectionChange(const QRect& oldSel) {
     const QRect newSel = m_selection.normalized();
     QRect dirty = oldSel.isNull() ? newSel : oldSel | newSel;
@@ -1513,37 +1542,38 @@ void OverlayWidget::paintEvent(QPaintEvent*) {
     };
     if (paintTrace) trace("begin");
 
-    // 底图 + 半透明黑罩:优先用预合成缓存(见 m_maskedBase 注释)。
+    // 底图 + 半透明黑罩。
     // 冻结底图是**物理像素**,窗口坐标是**逻辑像素**:按 DPR 反向缩放绘制,
     // 使 1 图像像素 = 1 设备像素。若直接 drawImage(rect(), frozen),Qt 会把图
     // 重采样到逻辑矩形,高分屏上预览发虚。
-    if (false && !m_maskedBase.isNull()) {
-        painter.drawPixmap(0, 0, m_maskedBase);
+    //
+    // ⚠️ 曾有过"预合成成一张 QPixmap 缓存"的优化(maskedBase()),一直是
+    //    `if (false && ...)` 未启用的死代码,已于 2026-12-01 删除:它每屏多持
+    //    一张 4K≈33MB 的 QPixmap,而拖选局部重绘(updateForSelectionChange)
+    //    已经把每帧成本压下来了,没有实测收益支撑这笔内存。要复活请先量。
+    if (!m_frozen.isNull()) {
+        painter.save();
+        painter.scale(1.0 / scale, 1.0 / scale);
+        painter.drawImage(QPoint(0, 0), m_frozen);
+        painter.restore();
     } else {
-        if (!m_frozen.isNull()) {
-            painter.save();
-            painter.scale(1.0 / scale, 1.0 / scale);
-            painter.drawImage(QPoint(0, 0), m_frozen);
-            painter.restore();
-        } else {
-            // ---- 底图尚未就绪(非光标屏异步补图中)----
-            //
-            // 这里**不**画"深色底 + 90α 黑罩":v1 那样做出来是一片死黑,用户
-            // 的结论是"副屏坏了"/"要动鼠标才出画面"。改成中性深灰 + 一圈
-            // 明显的"正在就绪"提示 —— 即使真的看到中间态,也知道是在准备,
-            // 而不是以为截图功能坏了。
-            painter.fillRect(rect(), QColor(42, 46, 52));
-            painter.setPen(QColor(210, 214, 220, 170));
-            QFont f = painter.font();
-            f.setPixelSize(qMax(14, qRound(16 * scale)));
-            painter.setFont(f);
-            painter.drawText(rect(), Qt::AlignCenter,
-                             QStringLiteral("正在准备该屏幕…"));
-            return;
-        }
-        // 半透明黑罩(逻辑坐标,覆盖整窗)
-        painter.fillRect(rect(), QColor(0, 0, 0, 90));
+        // ---- 底图尚未就绪(非光标屏异步补图中)----
+        //
+        // 这里**不**画"深色底 + 90α 黑罩":v1 那样做出来是一片死黑,用户
+        // 的结论是"副屏坏了"/"要动鼠标才出画面"。改成中性深灰 + 一圈
+        // 明显的"正在就绪"提示 —— 即使真的看到中间态,也知道是在准备,
+        // 而不是以为截图功能坏了。
+        painter.fillRect(rect(), QColor(42, 46, 52));
+        painter.setPen(QColor(210, 214, 220, 170));
+        QFont f = painter.font();
+        f.setPixelSize(qMax(14, qRound(16 * scale)));
+        painter.setFont(f);
+        painter.drawText(rect(), Qt::AlignCenter,
+                         QStringLiteral("正在准备该屏幕…"));
+        return;
     }
+    // 半透明黑罩(逻辑坐标,覆盖整窗)
+    painter.fillRect(rect(), QColor(0, 0, 0, 90));
     if (paintTrace) trace("base-done");
 
     // ---- 智能框选:预选高亮 ----
@@ -1749,8 +1779,9 @@ void OverlayWidget::drawSizeHint(QPainter& painter, const QRect& anchorLogical,
 
 void OverlayWidget::mousePressEvent(QMouseEvent* e) {
     emit activity();
-    // 懒加载(docs/30 §4.4):底图未就绪时,按下这一刻必须补抓 —— 否则
-    // "拖选"是在一张没有底图的画布上做的,松手也确认不了(selectionUsable 守卫)。
+    // 底图未就绪时(异步补图失败),按下这一刻必须补抓 —— 否则"拖选"是在一张
+    // 没有底图的画布上做的,松手也确认不了(selectionUsable 守卫)。这是恢复
+    // 路径的触发点,失效时完全静默,由 --overlay-backfill-flow 钉住。
     ensureFrozenImage();
     // 右键取消(可在设置里关掉)
     if (e->button() == Qt::RightButton) {
@@ -1839,9 +1870,12 @@ void OverlayWidget::mousePressEvent(QMouseEvent* e) {
 
 void OverlayWidget::mouseMoveEvent(QMouseEvent* e) {
     emit activity();
-    // 懒加载:指针**进入本屏**的任何移动都触发补抓(内部幂等,已就绪直接返回)。
-    // 放在 activity 之后、所有提前 return 之前 —— 悬停在浮条上也算"用户来了",
-    // 该屏底图仍要被补上(否则浮条挪到本屏时会闪一下空底)。
+    // 兜底补抓:该屏底图若还空着(异步补图失败),指针一动就同步再抓一次。
+    // 内部幂等(有图直接返回),所以放在所有提前 return 之前 —— 悬停在浮条上
+    // 也算"用户来了",那块屏的底图该补上,不该因为路径不同而漏。
+    //
+    // ⚠️ 这条路径是**最后一道**,不是主力:正常情况下异步补图早在用户移过来之前
+    //    就完成了,不会走到这里。
     ensureFrozenImage();
     // 拖拽/绘制过程中的移动一律不清高亮之外的状态;高亮本身只在"悬停浮条"分支里
     // 设置,下面每个提前 return 的分支都会把光标移出浮条 —— 统一在这里清一次即可。

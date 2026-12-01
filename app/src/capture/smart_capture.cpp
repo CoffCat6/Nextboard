@@ -4,10 +4,17 @@
 #include <QHash>
 #include <limits>
 #include <algorithm>
+#include <QCursor>
 #include <QElapsedTimer>
+#include <QGuiApplication>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QScreen>
 #include <QStringList>
+
+#include "host/core_bridge.hpp"
 
 #if defined(Q_OS_WIN)
 #include <dwmapi.h>
@@ -978,7 +985,179 @@ QVector<Candidate> probeElementAt(quintptr, const QPoint&, qreal, int, int, int,
                                   ProbeStats*) { return {}; }
 QStringList dumpElementTree(quintptr, int, int) { return {}; }
 QVector<ElementNode> buildElementSnapshot(quintptr, int, int, ProbeStats*) { return {}; }
-#endif  // Q_OS_WIN(段二:元素级 UIA)
+
+// ---- 前台窗口外框(Linux/Xlib;判据见头文件 foregroundWindowRect)----
+//
+// 与 probeWindows 共用上面匿名命名空间里的 windowOuterRect / readLongAtoms。
+// 独立一条短连接:它可能被会话层在任意时刻调用,不持有跨调用的 X 状态。
+QRect foregroundWindowRect() {
+    XInitThreads();   // 幂等(见文件头 include 处注释)
+    Display* d = XOpenDisplay(nullptr);
+    if (!d) return {};
+    const auto oldHandler = XSetErrorHandler(ignoreXErrors);
+    Window root = DefaultRootWindow(d);
+    const quint64 selfPid = quint64(::getpid());
+
+    // 本进程的窗口不算"前台应用":调用点紧接着 panel.hideForCapture(),此刻
+    // _NET_ACTIVE_WINDOW 可能仍指着刚收起的面板(或贴图/便签)。把它当成前台
+    // 只会把判屏引回光标/面板原地 —— 那正是本函数要摆脱的信息源。
+    const auto usable = [d, selfPid](Window w) -> bool {
+        if (w == None) return false;
+        const QVector<long> pid = readLongAtoms(d, w, "_NET_WM_PID", 1);
+        return pid.isEmpty() || quint64(pid.first()) != selfPid;
+    };
+
+    // ① _NET_ACTIVE_WINDOW:WM 的权威口径。消失/为 0 是正常状态(桌面刚切换、
+    //    暂无焦点窗),此时落到 ②,不当错误。
+    Window active = None;
+    {
+        const QVector<long> list = readLongAtoms(d, root, "_NET_ACTIVE_WINDOW", 1);
+        if (!list.isEmpty()) {
+            const Window w = Window(list.first());
+            if (usable(w)) active = w;
+        }
+    }
+
+    // ② 焦点回退。⚠️ 与 auto_paste.cpp 的 resolveForegroundPid 同一个已知现场:
+    //    面板收起后 X 焦点按 RevertToPointerRoot 回退,WM 可能整秒不设显式焦点,
+    //    此时 XGetInputFocus 返回 PointerRoot —— 而"事件实际投给谁"由指针决定。
+    //    把 PointerRoot 当成"没有前台窗口"会让这条判据在最常见的场景下直接失效。
+    if (active == None) {
+        Window focus = None;
+        int revert = 0;
+        XGetInputFocus(d, &focus, &revert);
+        if (focus == PointerRoot || focus == None) {
+            Window probeRoot = None, child = None;
+            int rx = 0, ry = 0, wx = 0, wy = 0;
+            unsigned mask = 0;
+            if (XQueryPointer(d, root, &probeRoot, &child, &rx, &ry, &wx, &wy, &mask)) {
+                focus = child;
+            }
+        }
+        // 沿父链上爬:WM 框架窗不带 _NET_WM_PID,真正的客户端窗在它下面一层。
+        Window w = focus;
+        for (int hops = 0; w != None && w != root && hops < 8; ++hops) {
+            if (!readLongAtoms(d, w, "_NET_WM_PID", 1).isEmpty()) {
+                // 带 PID 的窗口才算"客户端窗"。若是本进程的(面板/贴图/便签),
+                // 不采纳但**继续上爬** —— 有嵌在本进程窗口里的外部页面这种布局。
+                if (usable(w)) { active = w; break; }
+            }
+            Window qroot = None, qparent = None;
+            Window* kids = nullptr;
+            unsigned n = 0;
+            if (!XQueryTree(d, w, &qroot, &qparent, &kids, &n)) break;
+            if (kids) XFree(kids);
+            if (qparent == None || qparent == qroot) break;
+            w = qparent;
+        }
+    }
+
+    QRect out;
+    if (active != None && active != root) {
+        // 未映射/最小化的窗口不该参与判屏:它的矩形可能停在旧位置
+        // (KWin 会把"最小化后"的几何留在原处,照它判屏会落错屏)。
+        XWindowAttributes attr{};
+        if (XGetWindowAttributes(d, active, &attr) && attr.map_state == IsViewable) {
+            const QRect rect = windowOuterRect(d, active);
+            // ---- 退化矩形过滤(2026-11-30 实测撞到)----
+            //
+            // 实测在 KDE/XWayland 上 `_NET_ACTIVE_WINDOW` 会指向一个 **1x1 @ -1,-1**
+            // 的隐形窗口(XWayland 的辅助/input-only 窗,不是用户在看的东西)。
+            // 它落在任何屏之外,于是判屏只能回退到光标 —— 结果"碰巧"对,但判据
+            // 其实没起作用。这类窗口的存在会让"前台窗口优先"形同虚设,故显式剔除:
+            // 比 kMinForegroundEdge 还小的窗口不可能是"用户正在看的应用窗口"。
+            //
+            // 阈值取 32:前台窗口可能是小工具窗/计算器,但 32 已远小于任何可用窗口;
+            // 而 1x1 / 2x2 这类纯粹是隐藏窗口。
+            constexpr int kMinForegroundEdge = 32;
+            if (rect.width() >= kMinForegroundEdge && rect.height() >= kMinForegroundEdge) {
+                out = rect;
+            } else {
+                qInfo().nospace() << "前台窗口退化(" << rect.width() << "x" << rect.height()
+                                  << "@" << rect.x() << "," << rect.y() << " win=0x"
+                                  << QString::number(quintptr(active), 16)
+                                  << " title=\"" << readWindowName(d, active)
+                                  << "\"),忽略并回退到指针判据";
+            }
+        }
+    }
+    XSetErrorHandler(oldHandler);
+    XCloseDisplay(d);
+    return out;
+}
+#endif  // Q_OS_WIN(段二:元素级 UIA);foregroundWindowRect 的 Linux 实现在其中
+
+#if defined(Q_OS_WIN)
+// Windows:GetForegroundWindow() 是另一条待办。当前返回空 = 调用方回退到光标判据,
+// 与本项改动之前的行为**完全一致**(Windows 路径本次不动)。
+QRect foregroundWindowRect() { return {}; }
+#endif
+
+// ---- 落屏判据(见头文件)----
+//
+// 这里刻意**不改动 Windows 的行为**:foregroundWindowRect() 在 Windows 上是空,
+// 于是判据自动退化成"光标屏 → 主屏",与原实现等价。
+int decideCaptureScreen(QString* outSource, QRect* outForeground) {
+    const QList<QScreen*> screens = QGuiApplication::screens();
+    if (screens.isEmpty()) {
+        if (outSource) *outSource = QStringLiteral("no-screen");
+        if (outForeground) *outForeground = QRect();
+        return -1;
+    }
+
+    // 屏的**物理**矩形:按 output 名配对核心清单(xcap/RandR),不是
+    // geometry()×devicePixelRatio()。实测同一台机器上 devicePixelRatio() 对
+    // **每块屏**都报 1.5,而 DP-1/HDMI-A-1 实际是 1.0 —— 乘出来是个不存在的
+    // 矩形(1920x1080 → 2880x1620),前台窗口落在边缘时会判到相邻屏或落空。
+    // 核心清单的 x/y/width/height 是设备像素 + output 名,与 X root 坐标同域。
+    // 显示器清单**只取一次**:list_monitors 是一次核心 FFI + JSON 往返,
+    // 放在 lambda 里会被每块屏各调一遍(三屏 = 三次),而这张表在判屏这几十
+    // 微秒里不会变。
+    const QJsonArray monitors = CoreBridge::instance().listMonitors();
+    const auto physicalRectOf = [&monitors](QScreen* screen) -> QRect {
+        if (!screen) return {};
+        const QString name = screen->name();
+        for (const QJsonValue& v : monitors) {
+            const QJsonObject m = v.toObject();
+            if (m.value("name").toString() != name) continue;
+            const QRect rect(m.value("x").toInt(), m.value("y").toInt(),
+                             m.value("width").toInt(), m.value("height").toInt());
+            if (!rect.isEmpty()) return rect;
+        }
+        // 回退:核心没给出该屏(未就绪/名字对不上)时用几何×DPR。尺寸可能偏大,
+        // 但比"判不出屏"好 —— 判屏只需要覆盖该点的矩形。
+        return screenPhysicalRect(screen, QImage());
+    };
+
+    // ① 前台窗口所在屏。用**中心点**而非左上角:窗口左上角可能正好压在另一块
+    //    屏的边缘上(负坐标侧屏),中心点才是"用户在看的那块屏"。
+    const QRect fgRect = foregroundWindowRect();
+    if (outForeground) *outForeground = fgRect;
+    int activeScreen = -1;
+    if (!fgRect.isEmpty()) {
+        const QPoint fgCenter = fgRect.center();
+        for (int i = 0; i < screens.size(); ++i) {
+            if (physicalRectOf(screens[i]).contains(fgCenter)) { activeScreen = i; break; }
+        }
+    }
+    if (activeScreen >= 0) {
+        if (outSource) *outSource = QStringLiteral("foreground");
+        return activeScreen;
+    }
+
+    // ② 指针所在屏
+    const QPoint cursor = QCursor::pos();
+    for (int i = 0; i < screens.size(); ++i) {
+        if (screens[i]->geometry().contains(cursor)) {
+            if (outSource) *outSource = QStringLiteral("cursor");
+            return i;
+        }
+    }
+
+    // ③ 兜底:主屏(Qt 把主屏排在最前)
+    if (outSource) *outSource = QStringLiteral("primary");
+    return 0;
+}
 
 int elementAtSnapshot(const QVector<ElementNode>& nodes, const QRect& winPhysical,
                       const QPoint& cursor, int minSize, bool allowEqualWin) {
