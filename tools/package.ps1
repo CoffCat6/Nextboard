@@ -25,7 +25,20 @@ $Root      = Split-Path $PSScriptRoot -Parent
 $BuildDir  = Join-Path $Root 'app\build'
 $DistDir   = Join-Path $Root 'dist'
 $NsiFile   = Join-Path $Root 'tools\installer.nsi'
-$NsisBin   = 'D:\Program Files (x86)\NSIS\Bin\makensis.exe'
+# NSIS 位置按"环境变量 → 本机默认 → 标准安装 → PATH"依次找:CI(choco)装在
+# C:\Program Files (x86)\NSIS\makensis.exe,本机在 D:\...\NSIS\Bin\。
+$nsisCandidates = @(
+    $env:NB_NSIS,
+    'D:\Program Files (x86)\NSIS\Bin\makensis.exe',
+    (Join-Path ${env:ProgramFiles(x86)} 'NSIS\Bin\makensis.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+    (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+) | Where-Object { $_ -and (Test-Path $_) }
+$NsisBin   = $nsisCandidates | Select-Object -First 1
+if (-not $NsisBin) {
+    $q = Get-Command makensis -ErrorAction SilentlyContinue
+    if ($q) { $NsisBin = $q.Source }
+}
 $CrtSource = Join-Path $env:SystemRoot 'System32'
 # app-local CRT(文档 §4.2 方案 A):微软许可允许应用本地分发
 $CrtDlls   = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')
@@ -54,9 +67,10 @@ if (-not (Test-Path (Join-Path $BuildDir 'platforms\qwindows.dll'))) {
 }
 $makensis = $null
 if (-not $SkipInstaller) {
-    if ((Test-Path $NsiFile) -and (Test-Path $NsisBin)) { $makensis = $NsisBin }
+    if ((Test-Path $NsiFile) -and $NsisBin -and (Test-Path $NsisBin)) { $makensis = $NsisBin }
     else {
-        Warn "跳过安装包:需要 $NsiFile 与 NSIS($NsisBin)同时就位(当前缺其中之一)"
+        $nsisShown = if ($NsisBin) { $NsisBin } else { '未找到' }
+        Warn "跳过安装包:需要 $NsiFile 与 NSIS(当前 $nsisShown)同时就位"
         Warn '便携版 zip 仍会正常产出;补齐后重跑即可'
     }
 }
@@ -191,7 +205,10 @@ if ($makensis) {
     $env:TEMP = $tmpDir
     Push-Location $PSScriptRoot
     try {
-        cmd /c "`"$makensis`" `"$NsiFile`""
+        # ⚠️ 版本号必须**显式传进去**:installer.nsi 的 !ifndef 默认值是 0.2.0,
+        #    不传就会把任何版本都做成"0.2.0 安装包"(曾被漏掉,发型版本变了
+        #    而安装器显示旧版本)。SRC_DIR/OUT_FILE 由 APP_VERSION 派生。
+        cmd /c "`"$makensis`" /DAPP_VERSION=$Version `"$NsiFile`""
     } finally {
         Pop-Location
     }

@@ -18,26 +18,47 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ---- 路径配置(按需修改) ----
+# 默认值保持本机(D:\Qt、D:\VS2022)不变;CI 用环境变量覆盖,见
+# .github/workflows/release.yml:
+#   NB_QT_BIN      Qt 的 bin(windeployqt 所在);缺省取 install-qt-action 的 QT_ROOT_DIR
+#   NB_QT_CMAKE    cmake.exe;缺省回退 PATH 上的 cmake
+#   NB_QT_NINJA    ninja.exe;缺省回退 PATH 上的 ninja
+#   NB_VCVARS64    vcvars64.bat;cl 已在 PATH 时不需要它(CI 用 msvc-dev-cmd)
+#   Qt6_DIR / QT_ROOT_DIR  Qt6 的 CMake 包位置(install-qt-action 会设后者)
 $Root       = $PSScriptRoot
 $CoreDir    = Join-Path $Root 'core'
 $AppDir     = Join-Path $Root 'app'
 $BuildDir   = Join-Path $AppDir 'build'
-$QtBin      = 'D:\Qt\6.9.0\msvc2022_64\bin'
-$QtCMake    = 'D:\Qt\Tools\CMake_64\bin\cmake.exe'
-$QtNinja    = 'D:\Qt\Tools\Ninja\ninja.exe'
-$VcVars64   = 'D:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+if ($env:NB_QT_BIN)        { $QtBin = $env:NB_QT_BIN }
+elseif ($env:QT_ROOT_DIR)  { $QtBin = Join-Path $env:QT_ROOT_DIR 'bin' }
+else                       { $QtBin = 'D:\Qt\6.9.0\msvc2022_64\bin' }
+$QtCMake    = if ($env:NB_QT_CMAKE) { $env:NB_QT_CMAKE } else { 'D:\Qt\Tools\CMake_64\bin\cmake.exe' }
+$QtNinja    = if ($env:NB_QT_NINJA) { $env:NB_QT_NINJA } else { 'D:\Qt\Tools\Ninja\ninja.exe' }
+$VcVars64   = if ($env:NB_VCVARS64) { $env:NB_VCVARS64 } else { 'D:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat' }
 
 function Step($msg)  { Write-Host "`n==== $msg ====" -ForegroundColor Cyan }
 function Ok($msg)    { Write-Host "  [OK] $msg" -ForegroundColor Green }
 function Die($msg)   { Write-Host "  [FAIL] $msg" -ForegroundColor Red; exit 1 }
 
 # ---- 前置检查 ----
+# CMake/Ninja 允许回退到 PATH:CI runner 自带它们,Qt 工具目录则不一定存在。
+# vcvars64 只在 cl 不在 PATH 时才需要(本地双击/命令行构建要它,CI 的
+# msvc-dev-cmd 已经把变量备好了)。
 Step '检查环境'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Die 'cargo 不在 PATH,先安装 Rust(msvc 工具链)' }
-if (-not (Test-Path $QtCMake))  { Die "找不到 CMake: $QtCMake" }
-if (-not (Test-Path $QtNinja))  { Die "找不到 Ninja: $QtNinja" }
-if (-not (Test-Path $VcVars64)) { Die "找不到 vcvars64: $VcVars64(请改脚本头部的路径)" }
-Ok 'cargo / CMake / Ninja / vcvars64 全部就绪'
+$cmakeExe = if (Test-Path $QtCMake) { $QtCMake }
+            elseif (Get-Command cmake -ErrorAction SilentlyContinue) { 'cmake' }
+            else { $null }
+if (-not $cmakeExe) { Die "找不到 CMake: $QtCMake(也不在 PATH)" }
+$ninjaExe = if (Test-Path $QtNinja) { $QtNinja }
+            elseif (Get-Command ninja -ErrorAction SilentlyContinue) { 'ninja' }
+            else { $null }
+if (-not $ninjaExe) { Die "找不到 Ninja: $QtNinja(也不在 PATH)" }
+$needVcVars = -not (Get-Command cl -ErrorAction SilentlyContinue)
+if ($needVcVars -and -not (Test-Path $VcVars64)) {
+    Die "找不到 vcvars64: $VcVars64(且 cl 不在 PATH;请改脚本头部路径或先装 VS2022 C++ 工具链)"
+}
+Ok "cargo / CMake($cmakeExe) / Ninja($ninjaExe) / $(if ($needVcVars) { 'vcvars64' } else { 'cl 已在 PATH' }) 就绪"
 
 # ---- 第 1 步:core(nbcore.dll)----
 Step '构建 nbcore.dll (cargo build --release)'
@@ -83,12 +104,20 @@ if ($Clean) {
 $needConfigure = -not (Test-Path (Join-Path $BuildDir 'build.ninja'))
 
 # 在 MSVC 环境里执行 configure + build(cl 不在 PATH 时必须经 vcvars64)
-$cmdChain = "`"$VcVars64`" >nul && cd /d `"$BuildDir`" && "
+$cmdChain = ''
+if ($needVcVars) { $cmdChain += "`"$VcVars64`" >nul && " }
+$cmdChain += "cd /d `"$BuildDir`" && "
 if ($needConfigure) {
     Write-Host '  首次配置(CMake generate)...'
-    $cmdChain += "`"$QtCMake`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl .. && "
+    $qtCmakeDir = if ($env:Qt6_DIR) { $env:Qt6_DIR }
+                  elseif ($env:QT_ROOT_DIR) { Join-Path $env:QT_ROOT_DIR 'lib\cmake\Qt6' }
+                  else { $null }
+    $cmdChain += "`"$cmakeExe`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "
+    if ($qtCmakeDir) { $cmdChain += "-DQt6_DIR=`"$qtCmakeDir`" " }
+    if ($env:NB_UPDATE_CHECK_URL) { $cmdChain += "-DNB_UPDATE_CHECK_URL=`"$($env:NB_UPDATE_CHECK_URL)`" " }
+    $cmdChain += ".. && "
 }
-$cmdChain += "`"$QtNinja`""
+$cmdChain += "`"$ninjaExe`""
 
 cmd /c $cmdChain
 if ($LASTEXITCODE -ne 0) { Die 'app 构建失败(细节见上方输出)' }
@@ -108,7 +137,13 @@ $needDeploy = $Deploy -or
     -not (Test-Path (Join-Path $BuildDir 'imageformats\qico.dll'))
 if ($needDeploy) {
     Step '部署 Qt 运行库 (windeployqt)'
-    & (Join-Path $QtBin 'windeployqt.exe') --no-translations --no-system-d3d-compiler `
+    $windeployqt = Join-Path $QtBin 'windeployqt.exe'
+    if (-not (Test-Path $windeployqt)) {
+        $q = Get-Command windeployqt -ErrorAction SilentlyContinue
+        if (-not $q) { Die "找不到 windeployqt(既不在 $QtBin 也不在 PATH)" }
+        $windeployqt = $q.Source
+    }
+    & $windeployqt --no-translations --no-system-d3d-compiler `
         --no-opengl-sw (Join-Path $BuildDir 'nextboard.exe')
     if ($LASTEXITCODE -ne 0) { Die 'windeployqt 失败' }
     if (-not (Test-Path (Join-Path $BuildDir 'platforms\qwindows.dll'))) {
