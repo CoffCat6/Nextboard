@@ -541,7 +541,9 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg.endsWith(QStringLiteral("-flow")) || arg == QLatin1String("--todo-groups")
-            || arg == QLatin1String("--overlay-screen-flow")) {
+            || arg == QLatin1String("--overlay-screen-flow")
+            || arg == QLatin1String("--overlay-hotkey-flow")
+            || arg == QLatin1String("--overlay-backfill-flow")) {
             nb::PanelWindow::setAcceptanceModeForNextInstance();
             break;
         }
@@ -588,7 +590,9 @@ int main(int argc, char* argv[]) {
     bool updateFlow = false;
     bool todoGroups = false;
     bool dumpMonitors = false;
-    QString overlayScreenTarget;   // --overlay-screen-flow <屏名>
+    QString overlayScreenTarget;      // --overlay-screen-flow <屏名>(直接建遮罩)
+    QString overlayHotkeyTarget;      // --overlay-hotkey-flow <屏名>(复刻热键时序)
+    QString overlayBackfillTarget;    // --overlay-backfill-flow <屏名>(异步补图恢复)
     bool captureToolbarFlow = false;
     bool smartCaptureFlow = false;
     bool smartLiveFlow = false;
@@ -646,6 +650,12 @@ int main(int argc, char* argv[]) {
         // 多屏遮罩落屏自检:把光标移到指定屏,再走真实截图入口看遮罩建在哪。
         else if (arg == QLatin1String("--overlay-screen-flow") && i + 1 < argc)
             overlayScreenTarget = QString::fromLocal8Bit(argv[++i]);
+        // 同上,但先显示面板再收起 —— 复刻按热键的完整时序。
+        else if (arg == QLatin1String("--overlay-hotkey-flow") && i + 1 < argc)
+            overlayHotkeyTarget = QString::fromLocal8Bit(argv[++i]);
+        // 异步补图失败后的恢复自检:清空某屏底图后走"按下鼠标"路径,断言补回来。
+        else if (arg == QLatin1String("--overlay-backfill-flow") && i + 1 < argc)
+            overlayBackfillTarget = QString::fromLocal8Bit(argv[++i]);
         // 框选浮条 + 标注态验收:真遮罩 + 真鼠标事件,断言标注落点与合成图
         // (见 host/capture_toolbar_flow.cpp)。不写库,故不进 --data-dir 门禁。
         else if (arg == QLatin1String("--capture-toolbar-flow"))
@@ -720,7 +730,14 @@ int main(int argc, char* argv[]) {
     if (dumpMonitors) runFlow([] { nb::reportMonitors(); });
     if (!overlayScreenTarget.isEmpty()) {
         nb::setAcceptancePanel(&panel);
-        runFlow([&overlayScreenTarget] { nb::runOverlayScreenHotkeyFlow(overlayScreenTarget); });
+        runFlow([&overlayScreenTarget] { nb::runOverlayScreenFlow(overlayScreenTarget); });
+    }
+    if (!overlayHotkeyTarget.isEmpty()) {
+        nb::setAcceptancePanel(&panel);
+        runFlow([&overlayHotkeyTarget] { nb::runOverlayScreenHotkeyFlow(overlayHotkeyTarget); });
+    }
+    if (!overlayBackfillTarget.isEmpty()) {
+        runFlow([&overlayBackfillTarget] { nb::runOverlayBackfillFlow(overlayBackfillTarget); });
     }
     if (captureToolbarFlow) runFlow([] { nb::runCaptureToolbarFlow(); });
     if (smartCaptureFlow) runFlow([] { nb::runSmartCaptureFlow(); });

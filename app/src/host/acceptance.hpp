@@ -185,6 +185,14 @@ void runOverlayScreenFlow(const QString& targetScreen);
 /// startCaptureAfterHidingPanel** —— 完整复刻用户按热键的时序。
 /// runOverlayScreenFlow 只验"直接建遮罩",测不出面板参与时的交互问题。
 void runOverlayScreenHotkeyFlow(const QString& targetScreen);
+
+/// 异步补图失败后的恢复路径(--overlay-backfill-flow <屏名>)
+///
+/// 把指定屏的遮罩底图人为清空(复刻异步补图失败),再走用户的"按下鼠标"
+/// 同一条路径,断言底图被 frozenRequested 的接收者补了回来。
+/// 这条失效模式是**完全静默**的(信号无接收者时不崩不报),没有断言就只能靠
+/// 用户按下去发现"框了没反应"。
+void runOverlayBackfillFlow(const QString& targetScreen);
 /// 登记/读取验收用面板(main.cpp 在 runFlow 分支里登记)。
 void setAcceptancePanel(PanelWindow* panel);
 PanelWindow* acceptancePanel();

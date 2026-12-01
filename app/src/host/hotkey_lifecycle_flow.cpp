@@ -98,6 +98,10 @@ void runHotkeyLifecycleFlow(PanelWindow& panel) {
     // 事件重写同等断言。
     Q_UNUSED(panel);
     qInfo() << "HOTKEY-LIFECYCLE  非平台部分,跳过";
+    // ⚠️ 必须**也退出进程**:验收流是进程的主出口,只 return 会让程序留在事件循环
+    //    里直到外部超时 —— 跑脚本的人看到 exit=124(超时)会以为这条流挂了,
+    //    而日志里明明写着"跳过"。跳过要跳得干净。
+    QTimer::singleShot(0, qApp, [] { QCoreApplication::quit(); });
     return;
 #else
     QTimer::singleShot(1200, qApp, [&panel] {

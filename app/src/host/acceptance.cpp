@@ -15,9 +15,11 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QProcess>
 #include <QCursor>
 #include <QScreen>
 #include <QStringList>
+#include <QThread>
 #include <QTime>
 #include "capture/capture_session.hpp"
 #include <QTimer>
@@ -831,73 +833,292 @@ void runRestoreFlow(PanelWindow& panel) {
 }
 
 
-void runOverlayScreenFlow(const QString& targetScreen) {
-    QTimer::singleShot(1200, qApp, [targetScreen] {
-        QScreen* target = nullptr;
-        for (QScreen* s : QGuiApplication::screens()) {
-            if (s->name() == targetScreen) { target = s; break; }
+/// 收集当前会话里可见的遮罩,按屏名返回。
+static QStringList visibleOverlayScreens() {
+    QStringList covered;
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        auto* o = qobject_cast<OverlayWidget*>(w);
+        if (!o || !o->isVisible()) continue;
+        QScreen* s = o->screen();
+        covered << (s ? s->name() : QStringLiteral("(null)"));
+    }
+    return covered;
+}
+
+/// 关掉所有遮罩并等它们真正析构 —— **下一次 startCaptureSession 才能起来**
+/// (pruneOverlays 的忙碌早退按"还有活跃遮罩"判定)。
+static void tearDownOverlaysThen(std::function<void()> next) {
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        if (auto* o = qobject_cast<OverlayWidget*>(w)) o->close();
+    }
+    QTimer::singleShot(300, qApp, [next = std::move(next)] { next(); });
+}
+
+namespace {
+/// 把光标移到某点,并**确认它真的到了**(带重试)。
+///
+/// 为什么不能 setPos 完就当生效:XWayland 下指针位置由合成器持有,`setPos` 之后
+/// 客户端立刻读回可能仍是旧值 —— 实测会让验收流"默默在一个没生效的前提上断言",
+/// 表现为同一个命令时而红时而绿(首次运行红、紧接着再跑绿,因为位置已经对上了)。
+/// 这类**假前提**比断言本身写错更糟:它把环境问题伪装成产品缺陷。
+///
+/// @return true = 光标确实停在 target(±tolerance)。
+static bool moveCursorToAndVerify(const QPoint& target, int tolerance = 4) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        QCursor::setPos(target);
+        QApplication::processEvents();
+        QThread::msleep(15);
+        const QPoint now = QCursor::pos();
+        if (qAbs(now.x() - target.x()) <= tolerance &&
+            qAbs(now.y() - target.y()) <= tolerance) {
+            return true;
         }
-        if (!target) {
-            qWarning() << "OVERLAY-SCREEN FAIL 找不到屏" << targetScreen;
-            QCoreApplication::exit(2);
+    }
+    return false;
+}
+
+} // namespace
+
+/// 落屏验收的**公共主体**。
+///
+/// ## 为什么锚点必须是"外部前台窗口",不是光标
+///
+/// 这条流第一版把 `QCursor::setPos()` 移到目标屏再断言"遮罩在光标屏"。结果是
+/// **时而红时而绿**,而且红得很危险 —— 排查下来是 XWayland 下指针位置由合成器
+/// 持有,`setPos` 之后客户端读回的值会**来回翻转**:实测同一次运行里,
+/// 判定预期那一刻读到 DP-1,60ms 后 `startCaptureSession` 内部读到的却是 eDP-1。
+///
+/// 把断言建在一个自己都读不稳的输入上,得到的红绿都不说明产品好坏。故:
+///
+/// * **锚点** = 一个外部页面进程(它持有 `_NET_ACTIVE_WINDOW`;前台窗口是 WM 的
+///   权威状态,读它不会翻转);
+/// * **断言对象** = 遮罩落在**前台窗口那块屏**上;
+/// * 光标只当作"干扰项":把它挪到另一块屏,然后要求判据**无视它**。
+///
+/// 这正好就是用户报告的场景,而且是确定性可复现的。
+///
+/// ## 覆盖矩阵
+///
+///   ① `captureAllScreens=false`:只应有**前台窗口那块**遮罩。默认 true 时每屏
+///      都有遮罩,只验后者等于什么都没验 —— 这是本流存在的首要理由。
+///   ② 判据来源必须是 `foreground` 且落屏跟随前台,而不是跟随光标。
+///   ③ `captureAllScreens=true`:每屏都有遮罩,且非前台屏的底图经**异步补图**
+///      全部就绪(该路径曾因 `frozenRequested` 无人接收而长期静默失效)。
+///
+/// @param targetScreen 光标被"误导"到的屏名(与前台窗口屏必须是不同的屏)。
+static void runOverlayScreenMatrix(const QString& targetScreen, bool viaPanel,
+                                   std::function<void(int)> done) {
+    const QList<QScreen*> screens = QGuiApplication::screens();
+    QScreen* decoy = nullptr;
+    for (QScreen* s : screens) {
+        if (targetScreen.isEmpty() || s->name() == targetScreen) { decoy = s; break; }
+    }
+    if (!decoy) {
+        qWarning() << "OVERLAY-SCREEN FAIL 找不到屏" << targetScreen;
+        QCoreApplication::exit(2);
+        return;
+    }
+    if (screens.size() < 2) {
+        qWarning() << "OVERLAY-SCREEN SKIP 需要 ≥2 块屏才能验'前台优先'(只有"
+                   << screens.size() << " 块)";
+        QCoreApplication::exit(0);
+        return;
+    }
+
+    CoreFacade& core = CoreFacade::instance();
+    const QVariantMap before = core.call("get_settings").value("data").toMap();
+    const QVariant rawAll = before.value("captureAllScreens");
+    const bool savedAllScreens = rawAll.isValid() ? rawAll.toBool() : true;
+    // ⚠️ 计数器必须**堆分配**:nextStage 是 std::function 且被它自己捕获,
+    //    按引用捕获后再拷进闭包只得到一份指针副本 —— 早期版本 FAIL 打了日志、
+    //    RESULT 却报 0("假绿")。
+    auto failures = std::make_shared<int>(0);
+    const auto check = [failures](bool ok, const QString& what) {
+        if (!ok) { ++(*failures); qWarning().nospace() << "OVERLAY-SCREEN FAIL " << what; }
+        else qInfo().nospace() << "OVERLAY-SCREEN PASS " << what;
+    };
+
+    // ---- 准备:起外部页面进程,让它成为前台窗口 ----
+    QScreen* pageScreen = nullptr;
+    for (QScreen* s : screens) {
+        if (s != decoy) { pageScreen = s; break; }
+    }
+    const QRect pg = pageScreen->geometry();
+    const QRect pageRect(pg.left() + 80, pg.top() + 80,
+                         qMin(700, pg.width() - 160), qMin(500, pg.height() - 160));
+    auto* pageProc = new QProcess(qApp);
+    pageProc->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    pageProc->start(QCoreApplication::applicationFilePath(),
+                    {QStringLiteral("--acceptance-page"),
+                     QString::number(pageRect.left()), QString::number(pageRect.top()),
+                     QString::number(pageRect.width()), QString::number(pageRect.height())});
+    const auto cleanupPage = [pageProc] {
+        if (pageProc) { pageProc->kill(); pageProc->waitForFinished(1000); pageProc->deleteLater(); }
+    };
+    if (!pageProc->waitForStarted(3000)) {
+        check(false, QStringLiteral("前置:外部页面进程启动失败"));
+        cleanupPage();
+        qInfo().nospace() << "OVERLAY-SCREEN RESULT failures = " << *failures;
+        if (done) done(*failures);
+        return;
+    }
+
+    // 等它真的成为前台窗口。页面进程自己会 activateWindow(),WM 落地是异步的,
+    // 故轮询而非死等;判据是"foregroundWindowRect 落在页面矩形内"。
+    bool gotFocus = false;
+    for (int i = 0; i < 50; ++i) {
+        QApplication::processEvents();
+        QThread::msleep(40);
+        const QRect fg = nb::smart::foregroundWindowRect();
+        if (!fg.isEmpty() && pageRect.contains(fg.center())) { gotFocus = true; break; }
+    }
+    if (!gotFocus) {
+        // 环境拿不到焦点:如实报"未覆盖"并计一次失败 —— 不能静默跳过,
+        // 否则"没测"会被当成"测过了"。
+        check(false, QStringLiteral("前置:外部页面未能取得前台焦点(需要无人干扰的桌面)"));
+        cleanupPage();
+        qInfo().nospace() << "OVERLAY-SCREEN RESULT failures = " << *failures;
+        if (done) done(*failures);
+        return;
+    }
+    const QString anchorName = pageScreen->name();
+    qInfo().nospace() << "OVERLAY-SCREEN 前台锚点=" << anchorName
+                      << " 页面=" << pageRect << " 干扰光标屏=" << decoy->name()
+                      << " 原始 captureAllScreens=" << savedAllScreens;
+
+    // 把光标挪到**另一块**屏,作为干扰项。它是否真的到位不影响断言 —— 目的是
+    // 让"跟随光标"的错误实现必然给出与"跟随前台"不同的答案。
+    QCursor::setPos(decoy->geometry().center());
+    QApplication::processEvents();
+
+    // ---- 阶段 A:判据必须跟随前台窗口,无视光标 ----
+    {
+        QString source;
+        QRect fg;
+        const int idx = nb::smart::decideCaptureScreen(&source, &fg);
+        const QString picked = (idx >= 0 && idx < screens.size())
+                                   ? screens[idx]->name() : QStringLiteral("(越界)");
+        qInfo().nospace() << "OVERLAY-SCREEN 判据: 前台屏=" << pageScreen->name()
+                          << " 光标屏=" << decoy->name()
+                          << " -> 采用 " << picked << " 来源=" << source;
+        check(source == QStringLiteral("foreground"),
+              QStringLiteral("判据来源应为 foreground(实得 %1)").arg(source));
+        check(picked == anchorName,
+              QStringLiteral("判据跟随前台到 %1,而不是跟随光标 %2(实得 %3)")
+                  .arg(anchorName, decoy->name(), picked));
+    }
+
+    // ---- 阶段 B:captureAllScreens 两种取值下的实际建罩 ----
+    //
+    // ⚠️ 顺序有意义:false 必须排在前。它是唯一一条"落屏对象"断言(viaPanel=false
+    //    时),依赖此刻**前台窗口仍是外部页面**(阶段 A 刚验过,中间只隔一次
+    //    save_settings 和一次 setPos)。起过一次捕获会话之后前台焦点就没了
+    //    (落到 1x1 隐形窗口),再想复现这个前提就得重新给页面进程抢焦点。
+    struct Stage { bool allScreens; };
+    auto stages = std::make_shared<QList<Stage>>(QList<Stage>{{false}, {true}});
+    auto nextStage = std::make_shared<std::function<void()>>();
+    *nextStage = [&core, stages, nextStage, decoy, viaPanel, savedAllScreens,
+                  failures, check, done, cleanupPage, anchorName]() {
+        if (stages->isEmpty()) {
+            core.call("save_settings", QVariantMap{{"captureAllScreens", savedAllScreens}});
+            cleanupPage();
+            qInfo().nospace() << "OVERLAY-SCREEN RESULT failures = " << *failures;
+            if (done) done(*failures);
             return;
         }
-        // 把光标移到目标屏中心 —— 这是产品判定"光标屏"的依据
-        QCursor::setPos(target->geometry().center());
+        const bool allScreens = stages->takeFirst().allScreens;
+        core.call("save_settings", QVariantMap{{"captureAllScreens", allScreens}});
+
+        // 每次起会话前把光标重新挪到干扰屏(上一阶段收遮罩可能带走了指针)
+        QCursor::setPos(decoy->geometry().center());
         QApplication::processEvents();
-        const QPoint cursor = QCursor::pos();
-        QScreen* at = QGuiApplication::screenAt(cursor);
-        qInfo().nospace() << "OVERLAY-SCREEN 目标屏=" << target->name()
-                          << " 光标=(" << cursor.x() << "," << cursor.y() << ")"
-                          << " screenAt=" << (at ? at->name() : QStringLiteral("(null)"));
-        for (QScreen* s : QGuiApplication::screens()) {
-            qInfo().nospace() << "  " << s->name() << " " << s->geometry()
-                              << " contains(cursor)=" << s->geometry().contains(cursor);
+
+        if (viaPanel) {
+            acceptancePanel()->showAtCursor();
+            QApplication::processEvents();
         }
 
-        // 真正走产品入口
-        nb::startCaptureSession(nb::CaptureIntent::Region);
-        QApplication::processEvents();
-
-        // 收集遮罩并报告各自落在哪块屏
-        int failures = 0;
-        QStringList covered;
-        for (QWidget* w : QApplication::topLevelWidgets()) {
-            auto* o = qobject_cast<OverlayWidget*>(w);
-            if (!o || !o->isVisible()) continue;
-            QScreen* s = o->screen();
-            const QString name = s ? s->name() : QStringLiteral("(null)");
-            covered << name;
-            qInfo().nospace() << "  遮罩 on " << name << " geom=" << o->geometry()
-                              << " 底图=" << (o->hasFrozenImage()
-                                                  ? QStringLiteral("已就绪")
-                                                  : QStringLiteral("异步补图中"));
-        }
-        qInfo().nospace() << "OVERLAY-SCREEN 建了 " << covered.size() << " 块遮罩: "
-                          << covered.join(QStringLiteral(", "));
-        // ⚠️ 保持显示 1.5s:让外部脚本能用 X11 读到**真实**窗口几何。
-        //    K14 记录过"Qt 的 pos() 与合成器实际位置不一致",只信 Qt 内部值
-        //    会把"遮罩画错屏"误判成"没问题"。
-        QApplication::processEvents();
-
-        // 断言:光标所在屏必须有遮罩。这是 captureAllScreens 两种取值下都成立的语义。
-        const QString want = at ? at->name() : QString();
-        if (!want.isEmpty() && !covered.contains(want)) {
-            qWarning().nospace() << "OVERLAY-SCREEN FAIL 光标屏 " << want
-                                 << " 上没有遮罩(实际: " << covered.join(QStringLiteral(", ")) << ")";
-            ++failures;
+        // ⚠️ **面板路径不做"跟随谁"的断言**,只验"数量"与"底图就绪"。
+        //
+        // 原因(两次实测都栽在这里):`showAtCursor()` 会让**本进程面板**成为活动
+        // 窗口,面板一收起,焦点就落到一个 1x1 的隐形窗口上 —— 于是
+        //   ① 前台窗口判据拿不到东西,必然回退到光标;
+        //   ② 光标本身在 XWayland 下**会漂移**(实测同一次运行里预期 DP-1,
+        //      60ms 后读到 HDMI-A-1),任何以光标为基准的断言都是掷骰子。
+        //
+        // 这两点是环境的真实性质,不是产品缺陷 —— 产品在同样的时序下也应该
+        // 回退到光标,那正是它的设计。所以:
+        //   * viaPanel=false(直接起会话) → 断言"判据跟随前台";
+        //   * viaPanel=true (复刻热键)   → 断言"建罩数量 + 异步补图就绪"。
+        // 两条互补。**"跟随前台"的落屏断言只在 viaPanel=false 里做**,不要为了
+        // 让它在这里也绿而把光标当锚点 —— 那会得到一个靠不住的绿。
+        if (viaPanel) {
+            nb::startCaptureAfterHidingPanel(*acceptancePanel(), nb::CaptureIntent::Region);
         } else {
-            qInfo().nospace() << "OVERLAY-SCREEN PASS 光标屏 " << want << " 上有遮罩";
+            nb::startCaptureSession(nb::CaptureIntent::Region);
         }
-        qInfo() << "OVERLAY-SCREEN RESULT failures =" << failures;
+        QApplication::processEvents();
 
-        // 清理:保持 1.5s 供外部核对真实几何,再关会话退出
-        QTimer::singleShot(1500, qApp, [] {
-            for (QWidget* w : QApplication::topLevelWidgets()) {
-                if (auto* o = qobject_cast<OverlayWidget*>(w)) o->close();
+        // 遮罩几何要等一轮事件才稳定(showFullScreen 之后)
+        QTimer::singleShot(500, qApp, [allScreens, failures, check, nextStage,
+                                       anchorName, viaPanel]() {
+            const QStringList covered = visibleOverlayScreens();
+            qInfo().nospace() << "  建了 " << covered.size() << " 块遮罩: "
+                              << covered.join(QStringLiteral(", "));
+
+            if (!allScreens) {
+                // 用户报告的那条语义:关闭多屏时只有**一块**。
+                check(covered.size() == 1,
+                      QStringLiteral("captureAllScreens=false 只建 1 块遮罩(实得 %1: %2)")
+                          .arg(covered.size())
+                          .arg(covered.join(QStringLiteral(","))));
+                if (!viaPanel) {
+                    // 只有无面板路径在此刻还留着可靠锚点(前台窗口=外部页面),
+                    // 才断言"单块遮罩落在那块屏上"。
+                    check(covered.contains(anchorName),
+                          QStringLiteral("captureAllScreens=false 时遮罩在 %1 上(实得 %2)")
+                              .arg(anchorName, covered.join(QStringLiteral(","))));
+                } else {
+                    qInfo() << "  (面板路径:不断言落屏对象,见 nextStage 注释)";
+                }
+            } else {
+                const int screenCount = QGuiApplication::screens().size();
+                check(covered.size() == screenCount,
+                      QStringLiteral("captureAllScreens=true 建满 %1 块遮罩(实得 %2)")
+                          .arg(screenCount).arg(covered.size()));
+                // 这一条与判据无关(全屏建罩,每块屏都有),用锚点当探针只是
+                // 顺带确认"含前台屏在内的每块屏都没被漏掉"。
+                check(covered.contains(anchorName),
+                      QStringLiteral("captureAllScreens=true 时 %1 上也有遮罩")
+                          .arg(anchorName));
+                // 非前台屏的底图来自**异步补图**:不就绪说明那条路径断了
+                // (曾长期存在:frozenRequested 无接收者)。
+                int notReady = 0;
+                for (QWidget* w : QApplication::topLevelWidgets()) {
+                    auto* o = qobject_cast<OverlayWidget*>(w);
+                    if (!o || !o->isVisible()) continue;
+                    if (!o->hasFrozenImage()) {
+                        ++notReady;
+                        qWarning().nospace() << "  遮罩 on "
+                                             << (o->screen() ? o->screen()->name()
+                                                             : QStringLiteral("(null)"))
+                                             << " 底图仍未就绪(异步补图失败?)";
+                    }
+                }
+                check(notReady == 0,
+                      QStringLiteral("所有遮罩底图都就绪(未就绪 %1 块)").arg(notReady));
             }
-            QTimer::singleShot(300, qApp, [] { QCoreApplication::quit(); });
+
+            tearDownOverlaysThen([nextStage]() { (*nextStage)(); });
         });
+    };
+    (*nextStage)();
+}
+
+void runOverlayScreenFlow(const QString& targetScreen) {
+    QTimer::singleShot(1200, qApp, [targetScreen] {
+        runOverlayScreenMatrix(targetScreen, /*viaPanel=*/false,
+                               [](int) { QCoreApplication::quit(); });
     });
 }
 
@@ -910,55 +1131,101 @@ void setAcceptancePanel(PanelWindow* p) { g_acceptancePanel = p; }
 
 void runOverlayScreenHotkeyFlow(const QString& targetScreen) {
     QTimer::singleShot(1200, qApp, [targetScreen] {
-        QScreen* target = nullptr;
-        for (QScreen* s : QGuiApplication::screens())
-            if (s->name() == targetScreen) { target = s; break; }
-        if (!target) {
-            qWarning() << "OVERLAY-HOTKEY FAIL 找不到屏" << targetScreen;
-            QCoreApplication::exit(2);
+        // 与 runOverlayScreenFlow 同一套矩阵,只是每个阶段都先 showAtCursor() 显示
+        // 面板、再走 startCaptureAfterHidingPanel —— 完整复刻按热键的时序。
+        runOverlayScreenMatrix(targetScreen, /*viaPanel=*/true,
+                               [](int) { QCoreApplication::quit(); });
+    });
+}
+
+/// 异步补图失败后的恢复路径(--overlay-backfill-flow)
+///
+/// 为什么值得单独一条流:副屏底图由工作线程异步补,失败时该屏停在
+/// "正在准备该屏幕…" 且 selectionUsable() == false。恢复路径靠
+/// `frozenRequested` 信号 —— 而**信号没有接收者时是静默失效的**,不崩、不报错、
+/// 日志里一个字都没有,只有用户按下去发现"框了没反应"。本流把失效做成可断言的:
+///   ① 人为把一块非判据屏的底图清空(复刻异步补图失败);
+///   ② 断言它此刻确实不可用;
+///   ③ 触发按下鼠标的同一条路径(ensureFrozenImage);
+///   ④ 断言底图回来了、且尺寸与该屏物理尺寸自洽。
+void runOverlayBackfillFlow(const QString& targetScreen) {
+    QTimer::singleShot(1200, qApp, [targetScreen] {
+        const QList<QScreen*> screens = QGuiApplication::screens();
+        QScreen* decoy = nullptr;
+        for (QScreen* s : screens) {
+            if (s->name() == targetScreen) { decoy = s; break; }
+        }
+        if (!decoy || screens.size() < 2) {
+            qWarning() << "OVERLAY-BACKFILL SKIP 需要 ≥2 块屏且能找到" << targetScreen;
+            QCoreApplication::exit(0);
             return;
         }
-        // ① 光标放到目标屏
-        QCursor::setPos(target->geometry().center());
+
+        auto failures = std::make_shared<int>(0);
+        const auto check = [failures](bool ok, const QString& what) {
+            if (!ok) { ++(*failures); qWarning().nospace() << "OVERLAY-BACKFILL FAIL " << what; }
+            else qInfo().nospace() << "OVERLAY-BACKFILL PASS " << what;
+        };
+
+        // 全屏建罩,才能保证"非判据屏"一定存在(判据屏只有一块)。
+        CoreFacade::instance().call("save_settings", QVariantMap{{"captureAllScreens", true}});
+        nb::startCaptureSession(nb::CaptureIntent::Region);
         QApplication::processEvents();
-        // ② 面板显示在光标处(产品里由热键 A 的 showAtCursor 完成)
-        PanelWindow* panel = acceptancePanel();
-        panel->showAtCursor();
-        QApplication::processEvents();
-        qInfo().nospace() << "OVERLAY-HOTKEY 面板显示于 cursor=(" << QCursor::pos().x()
-                          << "," << QCursor::pos().y() << ") screen="
-                          << (QGuiApplication::screenAt(QCursor::pos())
-                                  ? QGuiApplication::screenAt(QCursor::pos())->name()
-                                  : QStringLiteral("(null)"));
-        // ③ 等面板真正上屏(与真实时序一致)
-        QTimer::singleShot(300, [target, panel] {
-            // ④ 走**产品同一入口**:收起面板 + 建立会话
-            nb::startCaptureAfterHidingPanel(*panel, nb::CaptureIntent::Region);
-            QApplication::processEvents();
-            QTimer::singleShot(400, [target] {
-                QStringList covered;
-                for (QWidget* w : QApplication::topLevelWidgets()) {
-                    auto* o = qobject_cast<OverlayWidget*>(w);
-                    if (!o || !o->isVisible()) continue;
-                    QScreen* s = o->screen();
-                    covered << (s ? s->name() : QStringLiteral("(null)"));
-                    qInfo().nospace() << "  遮罩 on " << (s ? s->name() : QStringLiteral("(null)"))
-                                      << " geom=" << o->geometry();
-                }
-                int failures = 0;
-                if (!covered.contains(target->name())) {
-                    qWarning().nospace() << "OVERLAY-HOTKEY FAIL 目标屏 " << target->name()
-                                         << " 无遮罩(实际: " << covered.join(QStringLiteral(",")) << ")";
-                    ++failures;
-                } else {
-                    qInfo().nospace() << "OVERLAY-HOTKEY PASS 目标屏 " << target->name() << " 有遮罩";
-                }
-                qInfo() << "OVERLAY-HOTKEY RESULT failures =" << failures;
-                QTimer::singleShot(1200, qApp, [] {
-                    for (QWidget* w : QApplication::topLevelWidgets())
-                        if (auto* o = qobject_cast<OverlayWidget*>(w)) o->close();
-                    QTimer::singleShot(300, qApp, [] { QCoreApplication::quit(); });
-                });
+
+        QTimer::singleShot(800, qApp, [failures, check, decoy]() {
+            // 挑一块**非判据屏**的遮罩下手:判据屏是同步抓的,拿它验不出异步路径。
+            OverlayWidget* victim = nullptr;
+            QStringList names;
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                auto* o = qobject_cast<OverlayWidget*>(w);
+                if (!o || !o->isVisible()) continue;
+                names << (o->screen() ? o->screen()->name() : QStringLiteral("(null)"));
+                if (o->screen() == decoy) victim = o;
+            }
+            qInfo().nospace() << "OVERLAY-BACKFILL 遮罩: " << names.join(QStringLiteral(", "));
+            if (!victim) {
+                check(false, QStringLiteral("找不到 %1 上的遮罩").arg(decoy->name()));
+                qInfo().nospace() << "OVERLAY-BACKFILL RESULT failures = " << *failures;
+                QCoreApplication::exit(*failures ? 1 : 0);
+                return;
+            }
+            check(victim->hasFrozenImage(),
+                  QStringLiteral("起始状态:该屏底图已就绪(异步补图正常)"));
+            if (!victim->hasFrozenImage()) {
+                // 起始就没图,恢复路径无从验证 —— 但这不是本流要测的缺陷,
+                // 报出来让人看,不计入失败(否则会和 --overlay-screen-flow 重复报同一件事)。
+                qWarning() << "OVERLAY-BACKFILL SKIP 初始就没有底图,跳过恢复断言";
+                qInfo().nospace() << "OVERLAY-BACKFILL RESULT failures = " << *failures;
+                QCoreApplication::exit(*failures ? 1 : 0);
+                return;
+            }
+
+            victim->simulateBackfillFailureForTest();
+            check(!victim->hasFrozenImage(),
+                  QStringLiteral("注入失败后该屏底图为空(中间态已复刻)"));
+
+            // 走用户按鼠标时的同一条路径
+            victim->ensureFrozenImage();
+
+            check(victim->hasFrozenImage(),
+                  QStringLiteral("按需重抓把底图补回来了(frozenRequested 有接收者)"));
+            if (victim->hasFrozenImage()) {
+                const QImage img = victim->frozenImage();
+                const QRect geo = decoy->geometry();
+                // 与该屏物理尺寸自洽:防止"补回来的其实是别屏的图"。
+                // 允许 DPR 舍入误差(±2px)。
+                const bool sized = qAbs(img.width() - qRound(geo.width() * decoy->devicePixelRatio())) <= 2
+                                   || qAbs(img.width() - geo.width()) <= 2;
+                check(img.width() > 0 && img.height() > 0 && sized,
+                      QStringLiteral("补回的底图尺寸与该屏自洽(实得 %1x%2,屏逻辑 %3x%4 dpr %5)")
+                          .arg(img.width()).arg(img.height())
+                          .arg(geo.width()).arg(geo.height())
+                          .arg(decoy->devicePixelRatio()));
+            }
+
+            tearDownOverlaysThen([failures]() {
+                qInfo().nospace() << "OVERLAY-BACKFILL RESULT failures = " << *failures;
+                QCoreApplication::exit(*failures ? 1 : 0);
             });
         });
     });
