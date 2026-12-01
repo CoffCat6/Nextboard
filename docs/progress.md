@@ -52,19 +52,32 @@ patchelf 缺失时按 apt/dnf/pacman 装,仍缺则硬失败;ImageMagick 兼容
 
 两个 `.ps1` 保持 UTF-8 BOM(PowerShell 5.1 解析中文注释的前提)。
 
-### 四、未在本地验证的部分
+### 四、首次真实运行暴露的问题
+
+* **Windows 构建 E0425**(已修):`capture/mod.rs` 用
+  `!cfg!(windows) && wayland_session_detected()` 短路,但 `cfg!` 不是编译期剔除,
+  函数本体却是 `#[cfg(not(windows))]` → Windows 编译找不到标识符。补同名
+  `#[cfg(windows)]` 桩返回 `false`。Linux 构建看不到,潜伏到 CI 才暴露。
+* **Linux 依赖清单一次通过**:core 单测 → core 构建 → app 构建全绿,
+  aqtinstall Qt 6.9.0 + jammy 依赖足够(含 pipewire PPA 的 libspa 头)。
+
+### 五、未在本地验证的部分
 
 本机没有 `pwsh`,Windows 两条命令链只能做静态检查(YAML 解析 + 各 `run` 块
 `bash -n`;.ps1 靠 BOM 与语法习惯保持 5.1 兼容)。**首次真实验证 = 推 tag 后看
 Actions**;若 Windows 端有路径问题,优先看 `build.ps1 -Clean` 那一步的日志。
 
-### 五、发第一个 Release
+### 六、发第一个 Release
 
 ```bash
 # 版本号已在 app/CMakeLists.txt(当前 0.2.0)
 git tag v0.2.0 && git push origin v0.2.0
 ```
 工作流跑完即出 Release;需要重传产物时在 Actions 页面手动触发同一版本即可。
+
+⚠️ 发布**失败后重发**:Release 还没生成时可以直接把 tag 移到修复提交
+(`git tag -f` 或删除后重建 + 强制推 tag);一旦 Release 已生成,就应升版本号
+(0.2.1)再发,不要移动已发布的 tag。
 
 
 ## 2026-12-01 Linux 多屏截图:落屏判据换成"前台窗口优先" + 异步补图恢复路径
