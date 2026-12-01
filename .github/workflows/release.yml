@@ -1,0 +1,248 @@
+# Release —— 推 v* 标签(或手动触发)自动构建发布包并创建 GitHub Release
+#
+# 产物:
+#   Linux   : Nextboard-<ver>-x86_64.AppImage / nextboard_<ver>-1_amd64.deb
+#   Windows : Nextboard-<ver>-portable.zip / Nextboard-Setup-<ver>.exe
+#   公共    : SHA256SUMS.txt
+#
+# 设计取舍(为什么不是"每个平台一台打包机"):
+#   * Qt 不从发行版取:Linux 22.04 仓里的 Qt 只有 6.2,低于项目下限 6.5;
+#     Windows 也不预装 6.9。两边都用 aqtinstall 装 6.9.0,**与本地构建同版本**,
+#     避免"CI 上能跑、本地不能跑"这类版本错位。
+#   * 发布动作走 `gh` 而不是第三方 action:项目文档(docs/04 §7.1)本来就要求
+#     发布机用 GitHub CLI,CI 里复用同一条命令,排障时不用在两套工具间切换。
+#   * `--clobber` 重传:同一 tag 重跑工作流是常态(构建失败重试),不该报
+#     "asset already exists" 就卡住。
+#
+# ⚠️ 版本号单一来源 = app/CMakeLists.txt 的 project(... VERSION)。
+#    tag 与它不一致时工作流**直接失败**,不发布 —— 宁可红,不发错版本。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要发布的版本号(X.Y.Z;留空 = 取 app/CMakeLists.txt)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  QT_VERSION: '6.9.0'
+  # 更新检查地址(docs/07):编译期常量,指向本仓库的 releases/latest。
+  # core 的 update.rs 已按 GitHub release JSON 形状解析,无需额外文件。
+  NB_UPDATE_CHECK_URL: https://api.github.com/repos/${{ github.repository }}/releases/latest
+
+jobs:
+  # ---------------------------------------------------------------- Linux
+  linux:
+    name: Linux (AppImage + deb)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: 安装系统依赖
+        run: |
+          # pipewire:22.04 自带 0.3.48,而 xcap 依赖的 pipewire-rs 0.10(libspa 0.10.1)
+          # 需要 1.0 的头(libspa-sys 的 screencast 结构在 1.0 才定型,见 core/Cargo.toml
+          # 的 [patch.crates-io] 注释)——本地 VM 验证时就是靠这个 PPA 才编过。
+          sudo add-apt-repository -y ppa:pipewire-debian/pipewire-upstream \
+            || echo "::warning::pipewire PPA 不可用,退回 jammy 自带版本(可能编不过 libspa-sys)"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build clang libssl-dev pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxtst-dev libxcb1-dev libxcb-cursor0 \
+            libpipewire-0.3-dev libgbm-dev libegl-dev \
+            libfuse2 patchelf imagemagick dpkg-dev file
+
+      - name: 安装 Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: linux
+          target: desktop
+          arch: linux_gcc_64
+          cache: true
+
+      - name: core 单测
+        run: cargo test --release --locked --manifest-path core/Cargo.toml
+
+      - name: 构建 core
+        run: cargo build --release --locked -p nbcore --manifest-path core/Cargo.toml
+
+      - name: 构建 app
+        run: |
+          cmake -S app -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQt6_DIR="$QT_ROOT_DIR/lib/cmake/Qt6" \
+            -DNB_UPDATE_CHECK_URL="$NB_UPDATE_CHECK_URL"
+          ninja -C build-linux
+
+      - name: 打包 AppImage + deb
+        env:
+          # linuxdeploy / linuxdeploy-plugin-qt 都是 AppImage:CI 里没有 FUSE,
+          # 让它们自解压运行(脚本内也用 LDAI_RUNTIME_FILE 规避 runtime 下载)。
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        # QT_ROOT_DIR 由 install-qt-action 写进 $GITHUB_ENV,上一步的 shell 里
+        # 能直接展开;但 ${{ env.* }} 不保证看得到它,故在脚本内转成脚本变量。
+        run: |
+          export QT_ROOT="$QT_ROOT_DIR"
+          export BUILD_DIR="$GITHUB_WORKSPACE/build-linux"
+          ./packaging/build-packages.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: packaging/dist/*
+          if-no-files-found: error
+
+  # -------------------------------------------------------------- Windows
+  windows:
+    name: Windows (portable.zip + Setup.exe)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: 安装 Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+
+      # build.ps1 检测到 cl 在 PATH 上就跳过 vcvars64(本地仍走原路径)。
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: 安装 NSIS
+        run: choco install nsis --no-progress -y
+
+      # NB_UPDATE_CHECK_URL 来自工作流级 env,子进程自动继承。
+      - name: 构建 + 部署 Qt 运行库
+        run: ./build.ps1 -Clean
+
+      - name: 打包 zip + 安装包
+        run: ./tools/package.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/Nextboard-*-portable.zip
+            dist/Nextboard-Setup-*.exe
+          if-no-files-found: error
+
+  # --------------------------------------------------------------- 发布
+  publish:
+    name: 创建 GitHub Release
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 汇总校验和
+        run: |
+          set -euo pipefail
+          cd dist
+          # 先删掉各平台自带的校验和,统一由这里生成一份(避免两份口径不一致)
+          rm -f ./*SHA256.txt
+          files=$(find . -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' \
+                    -o -name '*.zip' -o -name '*.exe' \) -printf '%f\n' | sort)
+          [ -n "$files" ] || { echo "::error::没有可发布的产物"; exit 1; }
+          echo "::group::发布产物"
+          echo "$files"
+          echo "::endgroup::"
+          sha256sum $files > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 解析并校验版本号
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            V="${INPUT_VERSION:-}"
+            if [ -z "$V" ]; then
+              V=$(grep -oP 'project\(Nextboard VERSION \K[0-9.]+' app/CMakeLists.txt | head -1)
+            fi
+            TAG="v${V#v}"
+          fi
+          VERSION="${TAG#v}"
+          CMAKE_V=$(grep -oP 'project\(Nextboard VERSION \K[0-9.]+' app/CMakeLists.txt | head -1)
+          if [ "$VERSION" != "$CMAKE_V" ]; then
+            echo "::error::tag=$TAG 对应版本 $VERSION,但 app/CMakeLists.txt 是 $CMAKE_V;先改版本号再发"
+            exit 1
+          fi
+          if [ -n "$(find dist -maxdepth 1 -name "*-${VERSION}*" -o -name "*_${VERSION}*" | head -1)" ]; then
+            :
+          else
+            echo "::error::产物文件名里没有版本 $VERSION,检查打包脚本"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "TAG=$TAG VERSION=$VERSION"
+
+      - name: 创建/更新 Release 并上传产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSETS=$(find dist -maxdepth 1 -type f -printf '%p\n')
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在,覆盖上传产物"
+            gh release upload "$TAG" $ASSETS --clobber
+            exit 0
+          fi
+          # 手动触发且远端还没有该 tag 时,让 gh 顺手把它建在当前提交上;
+          # tag 推送触发时 tag 已存在,不能再传 --target(会被拒)。
+          TARGET=()
+          if [ "$REF_TYPE" != "tag" ] \
+             && ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            TARGET=(--target "$SHA")
+          fi
+          gh release create "$TAG" $ASSETS \
+            --title "Nextboard $VERSION" \
+            --generate-notes \
+            "${TARGET[@]}"
