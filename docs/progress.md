@@ -3,6 +3,77 @@
 > 按里程碑记录关键决策与实测数据,保持第一代 phase 文档的习惯。
 
 
+## 2026-12-01 Linux 多屏截图:落屏判据换成"前台窗口优先" + 异步补图恢复路径
+
+> 触发:用户报「多屏截图功能有问题」。排查顺序是"先证明缺陷在哪一层,再改,
+> 最后把断言钉住"。核心结论:**落屏判据用错了 API**,而不是遮罩/采集坏了。
+
+### 一、缺陷:`QApplication::activeWindow()` 看不到系统级前台窗口
+
+原判据是 `QApplication::activeWindow()`(Qt 只知道**自己进程**的窗口)。而调用点
+在 `panel.hideForCapture()` **之后** —— 那时本进程没有任何活动窗口,于是它恒返回
+null。实测日志 7/7 次都是 `活动窗口屏=-1`,判据悄悄退化成"只看光标"。
+
+而 XWayland 下 `QCursor::pos()` 本身也不可靠(指针真实位置由合成器持有),所以
+"遮罩总落在上一块屏"这类报障就是这么来的。
+
+### 二、改法:`smart::foregroundWindowRect()` / `decideCaptureScreen()`
+
+判据抽到 `smart_capture.cpp`,走 X11 查询系统级前台窗口,顺序:
+`_NET_ACTIVE_WINDOW` → `XGetInputFocus`(+`PointerFocus`/`None` 时回退
+`XQueryPointer` 并爬父链) → 沿父链找 `_NET_WM_PID` 排除自身窗口。
+
+两个坑(都实测踩过):
+* **退化窗口**:XWayland 会把一个 1x1 的隐形窗口报成 `_NET_ACTIVE_WINDOW`,
+  落在所有屏之外 → 判据静默回退到光标,**"前台优先"从没被真正走到过**。
+  加 `kMinForegroundEdge = 32` 过滤并打日志。
+* **`devicePixelRatio()` 不可信**:三块屏全报 1.5,而 DP-1/HDMI-A-1 实际是 1.0。
+  用 `geometry().size() * dpr` 会算出不存在的矩形。改为按输出名匹配
+  `CoreBridge::listMonitors()` 的物理矩形。
+
+判据本身抽成自由函数还有个直接收益:**验收能断言判据**,而不是只能看它落出来的遮罩
+(captureAllScreens=true 时恒有遮罩,验不出判错)。
+
+### 三、补图失败后的恢复路径(`--overlay-backfill-flow`)
+
+异步补图失败时,该屏永远停在「正在准备该屏幕…」且 `selectionUsable()==false` ——
+框了也确认不了,只能取消重来。原因是 `frozenRequested` 信号**没有接收者**。
+
+失效是**完全静默的**(不崩、不报、日志一个字都没有)。补上接收者后,新增
+`--overlay-backfill-flow` 把它变成可断言的,并**做了反证**:把接收者改成
+`if (true) return;` 后该流确实变红(FAIL "按需重抓把底图补回来了")。
+
+### 四、顺带清理
+
+* 工作线程不再碰 `QScreen*`(QObject 只能在 GUI 线程读):先取 `geo/name/dpr` 三件套。
+* 删除死代码 `maskedBase()` / `m_maskedBase`:一直是 `if (false && ...)` 未启用,
+  但每屏多持一张 4K≈33MB 的 QPixmap,且无 `isNull()` 判空(重新启用即复活崩溃)。
+* `--hotkey-lifecycle-flow` 在 Linux 上是"跳过"分支,但只 `return` 不退出进程 →
+  跑脚本看到 exit=124(超时)。现在跳过也干净退出。
+
+### 五、验收
+
+| 流 | 结果 |
+| --- | --- |
+| `--overlay-screen-flow DP-1` | **0 failures**(判据跟随前台而非光标;单屏/多屏建罩) |
+| `--overlay-hotkey-flow DP-1` | **0 failures**(复刻热键时序,面板参与) |
+| `--overlay-backfill-flow DP-1` | **0 failures**(反证过:去掉接收者即变红) |
+| 其余 14 条既有流 | 全 0 failures,除 `--smart-live-flow` 的 2 项 |
+| `cargo test --release` | 405 passed / 0 failed |
+
+**`--smart-live-flow` 的 2 项失败已在基线构建上用 `git stash` 复现同样结果**,
+确认非本次引入,记录在 `docs/30` §7.6a。其中"屏 DP-1 漏框 1 个"指向 K15 那族
+逻辑/物理口径问题(DP-1 是 2880×1620 而 Qt 逻辑 1920×1080),**未修**。
+
+### 六、文档更正
+
+`docs/30` 里"会话底图内存减半"是**错的**,已收回:异步补图完成后每块屏都持有一张
+整屏底图,与旧懒加载的**最终状态**相同。省内存只发生在 `captureAllScreens=false`。
+同时把 §4.2 / §6 / §7.7 / §9 从"懒加载"改写成"同步 + 异步补图",并新增 §7.7
+记录"指针进入才抓"为什么被废弃(副屏黑屏是用户直接报障的缺陷)。
+
+---
+
 ## 2026-11-17 Linux:Wayland 会话默认切 XWayland + 便签"拖不动"结案 + 验收流全绿
 
 > 触发:用户报「待办贴屏便签无法移动」,并要求一并收口 11-14/11-15 那批 KDE

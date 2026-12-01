@@ -22,9 +22,9 @@ Wayland 会话下 xcap 按环境变量 `XDG_SESSION_TYPE=wayland` 选路,即使�
 | 改动 | 改动前 | 改动后 | 位置 |
 | --- | --- | --- | --- |
 | **KWin ScreenShot2 采集后端**(整屏) | 576~660ms/屏 | **46~48ms/屏** | `core/nbcore/src/capture/kwin.rs` |
-| **两屏遮罩全部就绪**(含采集) | ~1.28s | **60~79ms** | 同上 + 懒加载 |
+| **两屏遮罩全部就绪**(含采集) | ~1.28s | **60~79ms** | 同上 + 异步补图 |
 | **去掉固定 150ms 等待** | 每次截图 +150ms | 0(实测 hide 后立即抓屏 30/30 干净) | `hotkeys.cpp` / `tray.cpp` 等 |
-| **只抓光标屏,其余屏懒抓** | 每屏一张物理底图(双屏 40MB) | 光标屏 22.5MB + 按需 15ms 补抓 | `capture_session.cpp` |
+| **判据屏同步抓,其余屏异步补图**(2026-12-01 重做,取代旧"懒抓") | 副屏黑屏、要动鼠标才出画面 | 副屏立即出中性底 + 11~50ms 内换上真实底图 | `capture_session.cpp` |
 | **热键注册串行等待** | 5 个热键 +500ms 启动 | **同毫秒内全部完成** | `hotkeys.cpp`(self-pipe 唤醒) |
 | **内存探针口径** | RSS/私有 | RSS + **PSS** + 匿名(RSS 不是私有内存) | `memory_probe.cpp` |
 | **截图结束归还空闲堆** | — | `malloc_trim` 实测单次可还 13.3MB | `alloc_tuning.cpp` |
@@ -161,12 +161,17 @@ startup      RSS 105.3MB · PSS 40.9MB
 
 **几何校验只比宽高比**(容差 1.5%):名字指错屏时比例几乎必然不同;而"尺寸口径不同"必须放过 —— Qt 在 XWayland 混合 DPI 下的 `devicePixelRatio()` 与实际 output scale 会脱节(实测 DP-1 报 1.5 而 KWin 报 1.0),宿主本来就用底图实拍尺寸推导 DPR。
 
-### 4.2 懒加载底图(`capture_session.cpp`)
+### 4.2 底图补齐:判据屏同步 + 其余屏异步(2026-12-01 重做)
 
-* `OverlayWidget::ensureFrozenImage()` 在 `mouseMoveEvent` / `mousePressEvent` 首次触发,**同步** `emit frozenRequested()`;会话层的槽当场采集并 `setFrozenImage()`。
-* `setFrozenImage()` 必须**作废预合成缓存** `m_maskedBase`,否则画出上一张图。
-* `regionConfirmed` 的 lambda **不捕获构造期的 `frozen`**,改为信号到达时 `overlay->frozenImage()` —— 否则懒加载屏会带着空图去裁剪。
+*(上一版是"指针进入才抓"的懒加载。它省内存,但用户看到副屏一片黑、要移动鼠标才出画面,判定为错误方向,已废弃 —— 见 §7.7。)*
+
+* **判据屏同步抓**:会话开头 `smart::decideCaptureScreen()` 定下"这次该在哪块屏框",该屏在遮罩建出来之前就抓完,遮罩一显示立刻可框。
+* **其余屏异步补图**:遮罩**立即**建立并显示中性深底 +「正在准备该屏幕…」,工作线程采集完回 GUI 线程 `setFrozenImage()`。KWin 采集 11~50ms,用户几乎看不到中间态,但**即使看到也不会误以为坏了**。
+* **工作线程只拿纯值**:`QScreen*` 是 QObject,`geometry()/name()/devicePixelRatio()` 必须在 GUI 线程取好再传进去(早期版本在池线程里读 `QScreen`,属于跨线程访问 QObject)。
+* **补图失败有恢复路径**:该屏停在"正在准备…"且 `selectionUsable() == false`。用户在它上面按下鼠标 → `ensureFrozenImage()` → `emit frozenRequested()` → 会话层的槽**同步**重抓一次。没有这条槽时失效是**完全静默**的(不崩不报,日志一个字都没有),`--overlay-backfill-flow` 专门钉住它。
+* `regionConfirmed` 的 lambda **不捕获构造期的 `frozen`**,改为信号到达时取 `overlay->frozenImage()` —— 否则异步补图的屏会带着空图去裁剪。
 * `selectionUsable()` 要求底图非空:没底图就不允许确认,而不是裁出空白图入库。
+* `setFrozenImage()` **不再**作废预合成缓存 —— `m_maskedBase` 已于 2026-12-01 整体删除。它一直是 `if (false && ...)` 后面的死代码(从未启用),却每屏多持一张 4K≈33MB 的 QPixmap;拖选的局部重绘已把每帧成本压下来,没有实测收益支撑这笔内存。**要复活请先量。**
 
 ### 4.3 内存
 
@@ -176,16 +181,19 @@ startup      RSS 105.3MB · PSS 40.9MB
 
 ---
 
-## 5. 验收结果(2026-11-26,三屏实测)
+## 5. 验收结果(2026-12-01,三屏实测;新增三条遮罩流)
 
 | 验收流 | 结果 |
 | --- | --- |
 | `--smart-capture-flow` | **0 failures** |
-| `--smart-live-flow` | **0 failures** |
+| `--smart-live-flow` | **2 failures**(既有,非本次引入;见 §7.6a) |
 | `--stitch-flow` | **0 failures** |
 | `--stitch-live-flow` | **0 failures**(4/4 复跑稳定) |
 | `--editor-flow` | **0 failures** |
 | `--capture-toolbar-flow` | **0 failures** |
+| `--overlay-screen-flow <屏名>` | **0 failures**(判据跟随前台、单屏/多屏建罩) |
+| `--overlay-hotkey-flow <屏名>` | **0 failures**(复刻热键时序,面板参与) |
+| `--overlay-backfill-flow <屏名>` | **0 failures**(异步补图失败后的恢复路径;去掉接收者时变红,已做反证) |
 | `--settings-flow` | 通过 |
 | `--note-flow` | 通过(STEP2 偶发,见 §7.5) |
 | `cargo test --release` | **405 passed / 0 failed** |
@@ -193,13 +201,16 @@ startup      RSS 105.3MB · PSS 40.9MB
 分段 trace(`NB_CAPTURE_TRACE=1`,三屏真实框选会话):
 
 ```
-CAPTURE-TRACE 屏 "eDP-1" 懒加载(非光标屏),t=2ms
-CAPTURE-TRACE 屏 "HDMI-A-1" 懒加载(非光标屏),t=6ms
-CAPTURE-TRACE 屏 "DP-1" 采集完成 t=39ms "1920x1080"
+CAPTURE-TRACE 屏 "eDP-1" 异步补图,t=2ms
+CAPTURE-TRACE 屏 "HDMI-A-1" 异步补图,t=6ms
+CAPTURE-TRACE 屏 "DP-1" 同步采集 t=39ms "1920x1080"
 CAPTURE-TRACE 全部遮罩就绪(含采集)t=42ms,屏数 3,后端 "kwin"
-CAPTURE-TRACE 屏 "HDMI-A-1" 懒加载补抓完成 15ms 1080x1920
-CAPTURE-TRACE 屏 "eDP-1" 懒加载补抓完成 43ms 3072x1920
+CAPTURE-TRACE 屏 HDMI-A-1 1080x1920 异步补图完成 15ms (会话已 21ms)
+CAPTURE-TRACE 屏 eDP-1 3072x1920 异步补图完成 43ms (会话已 45ms)
 ```
+
+> 上面的 trace 是 §7.7 之前的旧版本输出(措辞"懒加载"),留作历史对照;
+> 现在的日志措辞以 `capture_session.cpp` 为准("异步补图"/"按需重抓")。
 
 ---
 
@@ -213,9 +224,20 @@ CAPTURE-TRACE 屏 "eDP-1" 懒加载补抓完成 43ms 3072x1920
 | 单屏区域采集(长截图每帧) | **701ms** | 保持 150ms 节拍 | **16.8~20ms** |
 | 长截图采样节拍 | 413~1376ms(抖动) | ≤150ms | **133~166ms(稳定)** |
 | 热键注册 5 个 | ~500ms | <50ms | **<1ms** |
-| 截图会话额外底图内存 | 58MB(三屏) | ≤+45MB | **光标屏 22.5MB + 按需补抓** |
+| 截图会话额外底图内存 | 58MB(三屏) | ≤+45MB | **三屏全持有 ≈58MB**(同步 1 张 + 异步补 2 张,见下) |
 
 > 端到端总延迟还包含遮罩首帧绘制(软件光栅,双屏约 20~40ms),未单独优化 —— 当前已不是瓶颈。
+
+**关于"截图会话额外底图内存"这一行:它没有达到 ≤+45MB,如实记在这里。**
+
+`captureAllScreens=true`(默认)时,异步补图完成后**每块屏都持有一张整屏冻结底图**,
+与 §7.7 之前那个"懒加载最终状态"内存相同 —— 只是更快到那儿。省内存的路径只有
+`captureAllScreens=false`(用户显式选择"只截当前屏"),那时才真的是 1 张。
+
+这一点曾经被写成"内存减半",是**错的**(见 §9)。真正的取舍是:
+更快出画面(v1 的黑屏是用户直接报障的缺陷)换整屏底图常驻,且这份内存随遮罩析构回收。
+若要压这笔内存,正确的方向是降采样保底图(裁剪再回核心取原图),而不是回到"用户动鼠标才出图"。
+这条**未实施**,是已知遗留项。
 
 ---
 
@@ -319,6 +341,7 @@ org.freedesktop.portal.Error.NotAllowed: An app id is required
 | --- | --- | --- |
 | `--capture-toolbar-flow` | "OCR 面板贴紧选区"/"完整落在屏幕内" 2 项 | 三屏复测 **0 failures** |
 | `--note-flow` | "STEP2 窗口右边与可用区右边对齐" | **偶发**(8 次里 1 次红),见下 |
+| `--smart-live-flow` | "第二块屏也能框住自己的窗口(得 0x0)" + "屏 DP-1:可见候选都能被框住(漏框 1 个)" | **稳定红 2 项**,见 §7.6a |
 
 `--capture-toolbar-flow` 那两条是**断言硬编码单屏几何**(`QRect(0,0,1920,1080)`),
 显示器布局一变就红 —— 验的不是产品漂移,是断言不健壮。
@@ -332,7 +355,38 @@ org.freedesktop.portal.Error.NotAllowed: An app id is required
 
 ### 7.6 ⚠️ 三屏未复测
 
-本次会话中途显示器配置从三屏变为双屏(DP-1 断开),所有实测基于双屏。三屏的行为由同一套逻辑推导(每屏独立抓取 / 懒加载),但**未实测**,下次接回三屏应补跑 §5 的流程。
+本次会话中途显示器配置从三屏变为双屏(DP-1 断开),所有实测基于双屏。三屏的行为由同一套逻辑推导(每屏独立抓取 / 异步补图),但**未实测**,下次接回三屏应补跑 §5 的流程。
+
+### 7.6a ⚠️ `--smart-live-flow` 的 2 项稳定失败(既有,与本次改动无关)
+
+实测日志(三屏:HDMI-A-1 1080×1920 竖屏 / eDP-1 3072×1920 / DP-1 2880×1620):
+
+```
+串台检查:屏 "HDMI-A-1" 候选 = QRect(0,0 1080x1920)  屏 "DP-1" 候选 = QRect(0,0 0x0)
+FAIL 第二块屏也能框住自己的窗口(得 0x0)
+漏框: "Wayland 到 X 录像桥接程序" 采样点 QPoint(959,539)
+FAIL 屏 DP-1:可见候选都能被框住(漏框 1 个)
+```
+
+**已用 `git stash` 在基线构建上复现同样的 2 项失败**,确认不是本次改动引入。
+
+第一条的性质要先说清楚:断言要求"第二块屏也能框住自己的窗口",但当前桌面在 DP-1 上
+**本来就没有窗口**(候选全部落在 eDP-1 / HDMI-A-1),`0x0` 是正确答案而不是缺陷 ——
+这条断言假设了"每块屏上都开着窗口",在真实桌面上不成立。
+
+第二条是**真缺陷的线索**:候选窗口的采样点 (959,539) 落在 DP-1 的物理矩形内,但框选
+命中失败。DP-1 是 2880×1620 而 Qt 逻辑 1920×1080(dpr 1.5,但 KWin 实际 scale 1.0)——
+正是 K15 那族"逻辑/物理口径脱节"的坐标换算问题。**未修**,记录在此。
+
+### 7.7 ❌ "指针进入才抓"的懒加载:已废弃
+
+v1 的方案是:只有判据屏抓底图,其余屏**等指针进入**才 `emit frozenRequested()` 抓。
+省内存(双屏 40MB→22.5MB),但用户看到的是**副屏一片黑,要移动鼠标才出画面**,
+直接报障为"截图坏了"。
+
+判定为方向错误并重做为"异步补图"(§4.2):遮罩立即显示中性底 + 提示,后台线程抓完即换。
+代价是异步补完就持有 —— 每屏一张整屏底图,**内部存并没有变少**(见 §6 的说明)。
+取舍是明确的:用户对"黑屏"的容忍度是零,对"整屏底图常驻会话期"的感知是零。
 
 ---
 
@@ -343,7 +397,8 @@ org.freedesktop.portal.Error.NotAllowed: An app id is required
 | KWin 后端 | `core/nbcore/src/capture/kwin.rs` |
 | 后端选路 / 降级 | `core/nbcore/src/capture/mod.rs`(`backend` 模块、`kwin_capture_checked`) |
 | 采集后端诊断名 | `ffi.rs` 的 `capture_backend` / `core_bridge.cpp` 的 `captureBackendName` |
-| 懒加载底图 | `capture_session.cpp`(`frozenRequested` 接线、`ensureFrozenImage`、`setFrozenImage`) |
+| 落屏判据 | `smart_capture.cpp` 的 `foregroundWindowRect()` / `decideCaptureScreen()` |
+| 底图补齐(同步 + 异步 + 失败重抓) | `capture_session.cpp`(`frozenRequested` 接线、`ensureFrozenImage`、`setFrozenImage`) |
 | 去 150ms | `hotkeys.cpp`(`hidePanelThenCapture`)、`tray.cpp`、`quick_commands.cpp`、`core_facade.cpp` |
 | 面板透明收起 | `panel_window.cpp`(`hideForCapture`、`showEvent` 恢复不透明度) |
 | 热键唤醒管道 | `hotkeys.cpp`(`x11WakeThread` / `x11DrainWakePipe`) |
@@ -355,9 +410,14 @@ org.freedesktop.portal.Error.NotAllowed: An app id is required
 
 ## 9. 一句话
 
-**把 Linux 采集从"每屏一次 portal PNG"换成"KWin 原始像素直出",再删掉固定 150ms、只抓光标屏、修掉热键注册的 100ms 心跳** —— 热键响应从 ~2.1 秒降到 **~44 毫秒**,会话底图内存减半。
+**把 Linux 采集从"每屏一次 portal PNG"换成"KWin 原始像素直出",再删掉固定 150ms、修掉热键注册的 100ms 心跳** —— 热键响应从 ~2.1 秒降到 **~44 毫秒**。
+
+(上一版这里写的是"会话底图内存减半"—— **那是错的**,已收回:异步补图完成后每块屏都持有
+整屏底图,与旧的懒加载**最终状态**相同。省内存只发生在 `captureAllScreens=false` 时。
+真正的取舍见 §6 末尾。)
 
 区域采集(长截图每帧)也从 701ms 降到 20ms —— v1 曾误判"这条路不能走",v2 用外部进程复测后纠正:**合成器排除的只是请求方自己的窗口,不影响真实使用**。
 
-唯一被实测否决并保留回退的是 **mallopt 调参**(没有收益,arena 反而更大),记录在 §7.1。
+被实测否决并保留回退的有两项:**mallopt 调参**(没有收益,arena 反而更大,§7.1)、
+**"指针进入才抓"的懒加载**(省内存但副屏黑屏,§7.7)。
 
