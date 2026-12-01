@@ -67,7 +67,6 @@ add_executable(nextboard WIN32
     src/host/memory_probe.cpp
     src/host/alloc_tuning.cpp
     src/host/session_caps.cpp
-    src/host/hotkey_portal.cpp
     src/panel/panel_window.cpp
     src/panel/qml_bootstrap.cpp
     src/panel/core_facade.cpp
@@ -85,6 +84,14 @@ add_executable(nextboard WIN32
     src/note/note_window.cpp
     src/note/note_registry.cpp
 )
+
+# hotkey_portal.cpp 只用 QtDBus(Windows 的 Qt 不带 DBus 模块,`QDBusArgument`
+# 直接找不到头文件),与 hotkeys.hpp 里 `#ifndef Q_OS_WIN` 的 portal 成员一一
+# 对应。**不能**放在上面的无条件列表里 —— 2026-12-01 首次 Windows 发布构建
+# 就断在这里(hotkey_portal.cpp: fatal error C1083: QDBusArgument)。
+if(UNIX AND NOT APPLE)
+    target_sources(nextboard PRIVATE src/host/hotkey_portal.cpp)
+endif()
 
 # ---- 主面板 QML(qt_add_qml_module → qrc,无运行期文件依赖) ----
 # qt_standard_project_setup 默认 RESOURCE_PREFIX /qt/qml;

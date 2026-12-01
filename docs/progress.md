@@ -58,6 +58,11 @@ patchelf 缺失时按 apt/dnf/pacman 装,仍缺则硬失败;ImageMagick 兼容
   `!cfg!(windows) && wayland_session_detected()` 短路,但 `cfg!` 不是编译期剔除,
   函数本体却是 `#[cfg(not(windows))]` → Windows 编译找不到标识符。补同名
   `#[cfg(windows)]` 桩返回 `false`。Linux 构建看不到,潜伏到 CI 才暴露。
+* **Windows 构建 C1083**(已修):`hotkey_portal.cpp`(KDE GlobalShortcuts,
+  只用 QtDBus)被无条件列进 `add_executable`,而 Windows 的 Qt 没有 DBus 模块
+  → `QDBusArgument: No such file or directory`。改为 `if(UNIX AND NOT APPLE)`
+  下 `target_sources`,与 `hotkeys.hpp` 里 `#ifndef Q_OS_WIN` 的 portal 成员对齐。
+  修后本地 Linux 全量重建通过(符号仍在、只是归属改了)。
 * **Linux 依赖清单一次通过**:core 单测 → core 构建 → app 构建全绿,
   aqtinstall Qt 6.9.0 + jammy 依赖足够(含 pipewire PPA 的 libspa 头)。
 
