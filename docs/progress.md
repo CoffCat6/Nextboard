@@ -65,6 +65,10 @@ patchelf 缺失时按 apt/dnf/pacman 装,仍缺则硬失败;ImageMagick 兼容
   修后本地 Linux 全量重建通过(符号仍在、只是归属改了)。
 * **Linux 依赖清单一次通过**:core 单测 → core 构建 → app 构建全绿,
   aqtinstall Qt 6.9.0 + jammy 依赖足够(含 pipewire PPA 的 libspa 头)。
+* **AppImage 产物名不带版本**(已修):continuous 版 linuxdeploy-plugin-appimage
+  输出 `Nextboard-x86_64.AppImage`,desktop 里的 `X-AppImage-Version` 只影响
+  内部元数据。脚本里补一步统一改名,产物名与 deb/zip 同口径。
+  v0.2.0 的 Release 资产名仍是旧口径(版本信息在 AppImage 内部)。
 
 ### 五、未在本地验证的部分
 

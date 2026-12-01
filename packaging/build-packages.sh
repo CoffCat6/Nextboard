@@ -114,11 +114,22 @@ find "$STAGE/usr/qml" "$STAGE/usr/plugins" -name "*.so*" -type f \
 
 echo "== [3/5] AppImage =="
 mkdir -p "$DIST"
-rm -f "$DIST/Nextboard-$VERSION-x86_64.AppImage"
+# 清掉上一轮的 AppImage(带版本名与不带版本名两种历史命名都清),否则下面的
+# "统一改名"会把旧文件当成刚构建的产物。
+rm -f "$DIST"/*.AppImage
 # ⚠️ --output=appimage 必须等号形式(空格形式被参数解析拒绝);
-# appimage 插件把产物写在 CWD,故 cd 进 dist 再调用。文件名取
-# desktop 的 Name + X-AppImage-Version(= Nextboard-$VERSION)。
+# appimage 插件把产物写在 CWD,故 cd 进 dist 再调用。
 ( cd "$DIST" && "$LD" --appdir "$STAGE" --output=appimage 2>&1 | tail -3 )
+# ⚠️ 别相信插件给的产物名:continuous 版 linuxdeploy-plugin-appimage 输出的是
+#    Nextboard-x86_64.AppImage(**不含版本号**),而 desktop 里的
+#    X-AppImage-Version 只影响 AppImage 内部元数据。2026-12-01 首次 CI 发布
+#    才发现(文档写的是 Nextboard-<ver>-x86_64.AppImage)。统一改名,
+#    让产物名自带版本、与 deb/zip 的命名口径一致。
+for f in "$DIST"/*.AppImage; do
+    [ -e "$f" ] || continue
+    [ "$(basename "$f")" = "Nextboard-$VERSION-x86_64.AppImage" ] || \
+        mv -f "$f" "$DIST/Nextboard-$VERSION-x86_64.AppImage"
+done
 
 echo "== [5/5] deb(/opt/nextboard + 系统位 desktop/icon) =="
 DEBROOT="$WORK/debroot"
