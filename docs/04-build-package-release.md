@@ -304,18 +304,53 @@ powershell -ExecutionPolicy Bypass -File tools\package.ps1 -SkipInstaller   # �
 
 ### 7.2 发布流程清单
 
+**CI 自动构建(推荐路径;`.github/workflows/release.yml`)**
+
 | # | 步骤 | 产出/留痕 |
 | --- | --- | --- |
-| 1 | §3.2 发布构建规程全过 | 构建日志/单测数 |
-| 2 | 改版本号;同步 README 状态、docs(架构文档仍有 Sciter 表述,顺手修订,见 §7.5) | commit |
+| 1 | §3.2 发布构建规程全过(核心单测在 CI 里也跑一遍) | 构建日志/单测数 |
+| 2 | 改版本号(`app/CMakeLists.txt`);同步 README/docs | commit |
 | 3 | commit(Conventional Commits) | commit hash |
-| 4 | `git tag vX.Y.Z && git push --tags` | tag |
-| 5 | `tools/package.ps1` | `dist/`(Setup + zip + SHA256) |
-| 6 | 干净环境冒烟(§6 清单) | 冒烟记录 |
-| 7 | 代码签名(§8 D6,未定则跳过并记录风险) | 签名状态 |
-| 8 | `gh release create vX.Y.Z`(本机已装 GitHub CLI)上传 Setup + zip + 校验和 | Release 页 |
-| 9 | 发布说明:变更摘要/已知问题/系统要求/构建环境 | Release notes |
-| 10 | 更新检查源就绪(§7.3) | 可被「检查更新」发现 |
+| 4 | `git tag vX.Y.Z && git push origin vX.Y.Z` | 触发工作流 |
+| 5 | CI:Qt 6.9.0(aqtinstall)→ 构建 core/app → 打包(见下) | Linux AppImage + deb / Windows zip + Setup |
+| 6 | CI:校验 tag 与 CMake 版本一致 → `gh release create/upload` | Release 页 + SHA256SUMS.txt |
+| 7 | 干净环境冒烟(§6 清单) | 冒烟记录 |
+| 8 | 发布说明:CI 用 `--generate-notes` 自动生成,再按需补充已知问题/系统要求 | Release notes |
+| 9 | 更新检查源就绪(§7.3):CI 构建已把 `NB_UPDATE_CHECK_URL` 编进二进制 | 可被「检查更新」发现 |
+
+工作流要点:
+
+* **推 `v*` 标签** 自动触发;也支持 **Actions 页面手动触发**(可填版本号,留空则取 CMake)。
+* **版本必须一致**:tag(或手动填的版本)与 `app/CMakeLists.txt` 的
+  `project(... VERSION)` 不一致时**工作流直接失败**——宁可红,不发错版本。
+  这是唯一强制的门禁,tag 打错不会被静默发出去。
+* **同一 tag 重跑**用 `gh release upload --clobber` 覆盖产物,不会卡在
+  "asset already exists"。
+* **Qt 版本两端一致**:Linux 22.04 仓里的 Qt 只有 6.2(低于下限 6.5),
+  Windows 也不预装 6.9 —— 两边都走 aqtinstall 6.9.0,与本地构建同版本。
+* **Linux 打包**复用 `packaging/build-packages.sh`(linuxdeploy + qt 插件);
+  CI 无 FUSE,脚本用 `APPIMAGE_EXTRACT_AND_RUN=1` 自解压运行。
+* **Linux 系统依赖**:除常规构建链外,pipewire 走
+  `ppa:pipewire-debian/pipewire-upstream` —— jammy 自带的 0.3.48 与
+  xcap 依赖的 pipewire-rs 0.10(libspa 0.10.1)头文件不匹配,本地 VM 验证时
+  也是靠这个 PPA(见 `core/Cargo.toml` 的 `[patch.crates-io]` 注释)。
+  仍用 22.04 而非 24.04,是为了 AppImage 的 glibc 下限(2.35)尽量宽。
+* **Windows 打包**复用 `build.ps1` / `tools/package.ps1`;两者已支持环境变量
+  覆盖路径(`NB_QT_BIN` / `NB_QT_CMAKE` / `NB_QT_NINJA` / `NB_VCVARS64` / `NB_NSIS`),
+  本地默认值不变。`ilammy/msvc-dev-cmd` 把 `cl` 放进 PATH 后,`build.ps1`
+  会跳过 vcvars64。
+* **更新检查地址**由 CI 统一注入
+  `https://api.github.com/repos/<owner>/<repo>/releases/latest`;本地构建仍默认留空
+  (功能禁用),需要时用 `NB_UPDATE_CHECK_URL=... ./build.sh` 或
+  `cmake -DNB_UPDATE_CHECK_URL=...` 打开。
+
+**本地手动发布(离线/排障用,与 CI 同一套脚本)**
+
+| # | 步骤 | 产出/留痕 |
+| --- | --- | --- |
+| 1 | `./build.sh all`(Linux)或 `build.ps1 -Clean -Test`(Windows) | 构建目录 |
+| 2 | `packaging/build-packages.sh`(Linux)或 `tools/package.ps1`(Windows) | `dist/` / `packaging/dist/` |
+| 3 | `gh release create vX.Y.Z ...` 上传产物 + 校验和 | Release 页 |
 
 ### 7.3 更新机制（v1 已实施;细节见 [07-auto-update.md](./07-auto-update.md)）
 
@@ -324,8 +359,11 @@ powershell -ExecutionPolicy Bypass -File tools\package.ps1 -SkipInstaller   # �
   不是原先写的宿主 `QNetworkAccessManager`**(2026-10-15 改判,理由见 07 §3 与本文 §8 D12:
   宿主侧要重复实现一遍应用内代理三态才谈得上一致,而版本比较放 Rust 才有表驱动单测)。
 - **v1 不做**:静默下载、差量升级、应用内安装;启动后台自动检查;托盘入口。
-- **检查地址仍是空置**:`app/CMakeLists.txt` 的 `NB_UPDATE_CHECK_URL` 留空 = 功能禁用
-  (入口可见但置灰并说明原因),渠道定了改这一行重编即启用 —— 07 §5。
+- **检查地址**:`app/CMakeLists.txt` 的 `NB_UPDATE_CHECK_URL` 默认留空 = 功能禁用
+  (入口可见但置灰并说明原因)。**CI 发布构建会显式注入本仓库的
+  `releases/latest`**(见 §7.2),所以 Release 页里下发的包默认可用「检查更新」;
+  本地构建想验证同一路径,用 `NB_UPDATE_CHECK_URL=... ./build.sh` 或
+  `cmake -DNB_UPDATE_CHECK_URL=...` —— 07 §5。
 - 后续(v2 设想):下载到临时目录 + SHA256 校验 + 引导用户运行安装包;前置是 D6 代码签名。
 - 注意:Qt6Network.dll 已在部署集内(v1 走 core 的 WinHTTP,不额外依赖它);失败(断网/代理/
   限流/404)一律给可读中文错误。

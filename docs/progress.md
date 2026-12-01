@@ -3,6 +3,70 @@
 > 按里程碑记录关键决策与实测数据,保持第一代 phase 文档的习惯。
 
 
+## 2026-12-01 发布自动化:推 tag 出四平台产物并举 Release
+
+> 触发:用户要求「github cli 自动构建 release 包」。目标是**一条 tag 命令**出
+> Linux AppImage + deb、Windows portable.zip + Setup.exe,并建好 Release。
+
+### 一、做法
+
+新增 `.github/workflows/release.yml`,三个 job:
+
+| job | runner | 产出 |
+| --- | --- | --- |
+| `linux` | ubuntu-22.04 | `Nextboard-<ver>-x86_64.AppImage` / `nextboard_<ver>-1_amd64.deb` |
+| `windows` | windows-2022 | `Nextboard-<ver>-portable.zip` / `Nextboard-Setup-<ver>.exe` |
+| `publish` | ubuntu-22.04 | 合并产物 + `SHA256SUMS.txt` + `gh release create/upload` |
+
+触发:`push` 匹配 `v*` 标签;另留 `workflow_dispatch`(可填版本号,留空取 CMake)。
+
+### 二、关键取舍
+
+* **版本一致性是硬门禁**:tag(或手动输入)与 `project(... VERSION)` 不等时
+  `publish` 直接失败。用假 `gh`/`git` 桩脚本本地演练过四条路径(tag 无 Release、
+  tag 有 Release→`--clobber`、手动触发且远端无 tag→`--target`、版本不一致→红),
+  另测了"产物名里没有版本号"也红。
+* **两端 Qt 都走 aqtinstall 6.9.0**:22.04 仓里 Qt 只有 6.2(低于下限 6.5),
+  Windows 也不预装 6.9;与本地构建同版本,避免"CI 能跑本地不能跑"。
+* **Linux 用 22.04 + pipewire PPA**:xcap 的 pipewire-rs 0.10 需要 1.0 头,
+  jammy 自带 0.3.48 编不过 —— 与本地 VM 验证时同一套(`core/Cargo.toml`
+  的 `[patch.crates-io]` 注释)。不用 24.04 是为了 AppImage 的 glibc 下限。
+* **Linux 打包直接复用 `packaging/build-packages.sh`**:CI 无 FUSE,靠
+  `APPIMAGE_EXTRACT_AND_RUN=1` 让 linuxdeploy 自解压运行。
+* **发布动作走 `gh`**:项目文档本来就要求发布机装 GitHub CLI,CI 复用同一条命令,
+  排障时不用在两套工具间切换。同 tag 重跑用 `--clobber` 覆盖。
+
+### 三、为 CI 对脚本做的参数化(本地默认值不变)
+
+`build.ps1`:`NB_QT_BIN` / `NB_QT_CMAKE` / `NB_QT_NINJA` / `NB_VCVARS64` 覆盖路径;
+CMake/Ninja 缺省回退 PATH;`cl` 已在 PATH 时跳过 vcvars64(`ilammy/msvc-dev-cmd`
+就是这么用的);`windeployqt` 也支持 PATH 回退。
+
+`tools/package.ps1`:NSIS 按"`NB_NSIS` → 本机默认 → 标准安装目录 → PATH"查找。
+顺带修掉一个**潜伏缺陷**:makensis 从未传 `/DAPP_VERSION`,而 `installer.nsi` 的
+`!ifndef` 默认值是 0.2.0 —— 版本号一变,安装器仍显示旧版本。
+
+`build.sh` / `packaging/build-packages.sh`:`NB_UPDATE_CHECK_URL` 可选注入;
+patchelf 缺失时按 apt/dnf/pacman 装,仍缺则硬失败;ImageMagick 兼容
+`convert`(IM6)/`magick`(IM7)。
+
+两个 `.ps1` 保持 UTF-8 BOM(PowerShell 5.1 解析中文注释的前提)。
+
+### 四、未在本地验证的部分
+
+本机没有 `pwsh`,Windows 两条命令链只能做静态检查(YAML 解析 + 各 `run` 块
+`bash -n`;.ps1 靠 BOM 与语法习惯保持 5.1 兼容)。**首次真实验证 = 推 tag 后看
+Actions**;若 Windows 端有路径问题,优先看 `build.ps1 -Clean` 那一步的日志。
+
+### 五、发第一个 Release
+
+```bash
+# 版本号已在 app/CMakeLists.txt(当前 0.2.0)
+git tag v0.2.0 && git push origin v0.2.0
+```
+工作流跑完即出 Release;需要重传产物时在 Actions 页面手动触发同一版本即可。
+
+
 ## 2026-12-01 Linux 多屏截图:落屏判据换成"前台窗口优先" + 异步补图恢复路径
 
 > 触发:用户报「多屏截图功能有问题」。排查顺序是"先证明缺陷在哪一层,再改,
