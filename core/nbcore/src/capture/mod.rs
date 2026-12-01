@@ -217,6 +217,18 @@ fn wayland_session_detected() -> bool {
     session.eq_ignore_ascii_case("wayland") || display.to_lowercase().contains("wayland")
 }
 
+/// Windows 桩:没有 Wayland 会话。
+///
+/// ⚠️ 必须**保留同名函数**,不能只在调用点写 `!cfg!(windows) && ...` ——
+/// `cfg!` 是**求值为 bool 的宏**,不是编译期剔除,Windows 下仍要解析
+/// `wayland_session_detected` 这个标识符;配 `#[cfg(not(windows))]` 的实定义
+/// 会直接 E0425(2026-12-01 首次 Windows CI 构建踩到;本地只在 Linux 构建,
+/// 这个断点潜伏了很久)。
+#[cfg(windows)]
+fn wayland_session_detected() -> bool {
+    false
+}
+
 /// 枚举全部显示器;失败时返回空表(调用方自行兜底)。
 pub fn monitors() -> Vec<MonitorInfo> {
     let capturer = XCapCapturer;
@@ -579,7 +591,7 @@ pub fn capture_monitor_region(
     let (mw, mh) = (monitor.width()?, monitor.height()?);
     let scale = monitor.scale_factor().unwrap_or(1.0);
     let scaled_screen = !(scale > 0.9 && scale < 1.1);
-    let wayland_session = !cfg!(windows) && wayland_session_detected();
+    let wayland_session = wayland_session_detected();
     if !scaled_screen && !wayland_session {
         // 无缩放且非 Wayland:逻辑=物理,直抓(带可读的越界错误)
         if region_w > mw || region_h > mh || region_x.saturating_add(region_w) > mw
